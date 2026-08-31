@@ -946,7 +946,15 @@ function mdToHtml(src) {
     const fm = line.match(/^%%MDF(\d+)%%$/);
     if (fm) { closeAll(); out.push(`<pre><code>${esc(fences[+fm[1]])}</code></pre>`); i++; continue; }
 
-    if (!line.trim()) { closeAll(); i++; continue; }
+    if (!line.trim()) {
+      // Liste "lache" : une ligne vide entre deux puces ne termine pas la liste,
+      // sinon une numerotation 1. / 2. / 3. repartirait a 1 a chaque item.
+      let j = i + 1;
+      while (j < lines.length && !lines[j].trim()) j++;
+      const listContinues = stack.length && j < lines.length && /^\s*([-*+]|\d+[.)])\s/.test(lines[j]);
+      if (!listContinues) closeAll();
+      i++; continue;
+    }
 
     // Tableau : ligne d'en-tête suivie d'une ligne de séparation
     if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {

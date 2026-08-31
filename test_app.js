@@ -170,6 +170,9 @@ check("gras", mdBold.includes("<strong>Mariama Adebayo</strong>"), mdBold);
 const mdList = run(`mdToHtml("Liste :\\n- **Mariama**\\n  - **Pays** : Congo B\\n  - **Niveau** : Manager\\n- **Zainab**")`);
 check("liste imbriquée dans le <li> parent", mdList.includes("<li><strong>Mariama</strong><ul>") && mdList.includes("<li><strong>Pays</strong> : Congo B</li>") && mdList.includes("</ul></li><li><strong>Zainab</strong></li></ul>"), mdList);
 
+const mdLoose = run(`mdToHtml("1. **Omar**\\n   - Score : 42\\n\\n2. **Ayo**\\n   - Score : 37")`);
+check("liste numérotée lâche = une seule <ol>", mdLoose.split("<ol>").length === 2 && mdLoose.includes("<li><strong>Omar</strong>") && mdLoose.includes("<li><strong>Ayo</strong>"), mdLoose);
+
 const mdPara = run(`mdToHtml("Ligne un.\\n\\nLigne deux.")`);
 check("paragraphes séparés", mdPara === "<p>Ligne un.</p><p>Ligne deux.</p>", mdPara);
 
