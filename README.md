@@ -14,6 +14,18 @@ python3 -m http.server 8931
 
 Aucune étape de build : HTML/CSS/JS statique. `data.js` contient les données pré-chargées ; il est aussi possible de charger un classeur Excel directement dans le navigateur (glisser-déposer ou bouton « Charger un Excel »).
 
+### Docker
+
+```bash
+docker build -t mtn-reward-app .
+docker run -p 8080:80 mtn-reward-app
+# ou
+docker compose up -d
+# puis ouvrir http://localhost:8080
+```
+
+Le conteneur sert la partie statique ; le Copilot bascule alors automatiquement sur le moteur local (l'endpoint `/api/chat` est propre à Vercel).
+
 ## Fonctionnalités
 
 - **Reporting exécutif amélioré** : 6 KPIs + sous-onglets *Vue d'ensemble* (mix par raison, priorité & gouvernance), *Analyses* (graphiques canvas : coût par pays, augmentation par raison, donut gouvernance, scatter risque×augmentation, exposition « sous le marché » par famille), *Export* (6 rapports CSV prêts / aperçus).

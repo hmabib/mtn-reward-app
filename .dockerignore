@@ -1,0 +1,9 @@
+# Docker
+.dockerignore
+.git/
+.gitignore
+README.md
+test_app.js
+build_data.py
+Dockerfile
+docker-compose.yml
