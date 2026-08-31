@@ -955,7 +955,7 @@ function copilotAnswer(q) {
 function viewCopilot() {
   const qa = rows("08_Reward_BP_Copilot_QA");
   const cards = qa.map((c) => `
-    <div class="qa-card">
+    <div class="qa-card clickable" data-prompt="${esc(c["User Prompt"])}" title="Cliquer pour poser cette question">
       <div class="meta">
         <span class="badge mtn">${esc(c["Prompt ID"])}</span>
         <span class="badge info">${esc(c["User Persona"])}</span>
@@ -996,7 +996,7 @@ function viewCopilot() {
         <p class="section-sub" style="margin-top:8px">La clé OPENAI_API_KEY est lue côté serveur (env Vercel) — jamais exposée au navigateur.</p>
       </div>
     </div>
-    <h3 style="margin:18px 0 10px">Scénarios types (dataset Q&amp;A)</h3>
+    <h3 style="margin:18px 0 10px">Scénarios types (dataset Q&amp;A) <span class="section-sub" style="font-size:.75rem">— cliquez une carte pour charger la question</span></h3>
     <div class="qa-grid">${cards}</div>`;
 }
 
@@ -1406,6 +1406,15 @@ function attachHandlers(tabId) {
   };
   if (cBtn) cBtn.addEventListener("click", ask);
   if (cIn) cIn.addEventListener("keydown", (e) => { if (e.key === "Enter") ask(); });
+
+  // Cartes Q&A cliquables : pré-remplit la question et lance la requête
+  view.querySelectorAll(".qa-card[data-prompt]").forEach((card) => {
+    card.addEventListener("click", () => {
+      const inEl = document.getElementById("copilotInput");
+      if (inEl) { inEl.value = card.dataset.prompt; inEl.focus(); }
+      ask();
+    });
+  });
 
   // Paramètres de l'agent
   const panel = document.getElementById("agentSettings");

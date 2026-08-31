@@ -144,6 +144,7 @@ run(`state.agent.useAI = false;`);
 const copHtml = run(`(TABS.find(x=>x.id==="copilot").view)()`);
 check("badge 'Mode local' quand useAI=false", copHtml.includes("Mode local"));
 check("panneau paramètres présent", copHtml.includes("data-agent=") && copHtml.includes("gpt-4o-mini"));
+check("cartes Q&A cliquables", copHtml.includes("qa-card clickable") && (copHtml.match(/data-prompt=/g) || []).length >= 36, (copHtml.match(/data-prompt=/g) || []).length + " cartes");
 run(`state.agent.useAI = true;`);
 check("contexte agent construit", run(`buildAgentContext()`).includes("offer_recap") && run(`JSON.parse(buildAgentContext()).config.targetCompa`) === 0.95);
 run(`CONFIG.targetCompa = 0.90; saveConfig();`);
