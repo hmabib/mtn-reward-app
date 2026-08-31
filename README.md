@@ -16,16 +16,17 @@ Aucune étape de build : HTML/CSS/JS statique. `data.js` contient les données p
 
 ## Fonctionnalités
 
-- **Exec Dashboard** : KPIs du portefeuille d'offres (36 cas, coût total, mix par raison, gouvernance).
+- **Reporting exécutif amélioré** : 6 KPIs + sous-onglets *Vue d'ensemble* (mix par raison, priorité & gouvernance), *Analyses* (graphiques canvas : coût par pays, augmentation par raison, donut gouvernance, scatter risque×augmentation, exposition « sous le marché » par famille), *Export* (6 rapports CSV prêts / aperçus).
+- **Agent conversationnel OpenAI** : `/api/chat` (function serverless Vercel) appelle OpenAI avec le contexte de données compact ; clé `OPENAI_API_KEY` lue côté serveur (env Vercel), jamais exposée au navigateur. Bascule automatique sur le moteur local si l'API est indisponible. **Paramétrage dans le Copilot** : modèle (gpt-4o-mini, gpt-4o, gpt-4.1…), température, tokens max, instructions système additionnelles, activation OpenAI on/off — persisté localement.
 - **Offer Decision Card** : fiche décisionnelle par cas + recommandation IA générée, export CSV et impression PDF.
 - **Fiche Personne (360°)** : profil employé + offres + pay equity + rétention + merit, export CSV / PDF.
-- **6 agents** : Salary Proposal, Benchmarking, Increase Planning, Pay Equity, Retention Risk, Reward Copilot (Q&A en langage naturel).
+- **6 agents** : Salary Proposal, Benchmarking, Increase Planning, Pay Equity, Retention Risk, Reward Copilot.
 - **Filtres** : recherche libre, pays, job family sur chaque tableau.
-- **Tris** : clic sur les en-têtes de colonnes (asc/desc),
-- **Édition** : double-clic sur une cellule pour la modifier ; persistance locale (navigateur), réinitialisation depuis Configuration.
-- **Exports CSV** : chaque tableau exporte les lignes filtrées/triées (séparateur `;`, compatible Excel).
-- **Configuration** : compa-ratio cible, seuil pay equity, seuils de risque rétention, paramètres par pays (FX, inflation, budget, prime marché, poids risque IA).
-- **Deep-linking** : `index.html#person`, `#decision`, `#copilot`…
+- **Tris** : clic sur les en-têtes de colonnes (asc/desc).
+- **Édition** : double-clic sur une cellule ; persistance locale, réinitialisation depuis Configuration.
+- **Exports CSV** : chaque tableau exporte les lignes filtrées/triées (séparateur `;`, BOM, compatible Excel).
+- **Configuration** : compa-ratio cible, seuil pay equity, seuils de risque rétention, paramètres par pays.
+- **Deep-linking** : `index.html#exec-analytics`, `#exec-export`, `#person`, `#copilot`…
 
 ## Données
 
@@ -41,6 +42,14 @@ Toutes les données sont **synthétiques** (entraînement / évaluation) — auc
 ```bash
 python3 build_data.py
 ```
+
+### Agent conversationnel (OpenAI)
+
+1. Dans Vercel : **Project → Settings → Environment Variables** → ajouter `OPENAI_API_KEY`.
+2. Redéployer. L'API `/api/chat` lit la clé côté serveur.
+3. Dans le Copilot : bouton **Paramètres** pour choisir modèle / température / tokens / instructions / mode (OpenAI ou local).
+
+Sans `OPENAI_API_KEY`, le Copilot bascule automatiquement sur le moteur local (réponses déterministes).
 
 ## Tests
 

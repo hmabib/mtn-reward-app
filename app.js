@@ -11,11 +11,13 @@ let DATA = window.MTN_DATA || { templates: {}, offer: {} };
 
 const state = {
   tab: "exec",
+  reportTab: "overview", // overview | analytics | export
   caseId: null,
   empId: null,
   filters: {},          // tabId -> {search, country, family}
   sort: {},             // tabId -> {key, dir: 1|-1}
   copilotAnswer: null,
+  agent: null,          // initialisé après DEFAULT_AGENT
 };
 
 /* ---------------- Configuration (éléments configurables) ---------------- */
@@ -40,6 +42,64 @@ function loadConfig() {
 }
 let CONFIG = loadConfig();
 function saveConfig() { localStorage.setItem(CONFIG_KEY, JSON.stringify(CONFIG)); }
+
+/* ---------------- Paramétrage de l'agent conversationnel ---------------- */
+const AGENT_KEY = "mtnRewardAgent";
+const DEFAULT_AGENT = {
+  model: "gpt-4o-mini",     // modèle OpenAI utilisé par l'agent
+  temperature: 0.2,         // 0 = déterministe, 2 = créatif
+  maxTokens: 900,           // taille max de réponse
+  useAI: true,              // si OpenAI indisponible -> fallback local automatique
+  systemAppend: "",         // instructions additionnelles au prompt système
+};
+function loadAgentSettings() {
+  try {
+    const raw = localStorage.getItem(AGENT_KEY);
+    if (!raw) return structuredClone(DEFAULT_AGENT);
+    return { ...structuredClone(DEFAULT_AGENT), ...JSON.parse(raw) };
+  } catch { return structuredClone(DEFAULT_AGENT); }
+}
+function saveAgentSettings() { localStorage.setItem(AGENT_KEY, JSON.stringify(state.agent)); }
+state.agent = loadAgentSettings();
+
+/* Contexte de données compact envoyé à l'agent (synthétique) */
+function buildAgentContext() {
+  const pack = (name, limit = 60) => {
+    const objs = rows(name);
+    return { rowcount: objs.length, sample: objs.slice(0, limit) };
+  };
+  return JSON.stringify({
+    note: "Données synthétiques MTN Reward (entraînement).",
+    config: { targetCompa: CONFIG.targetCompa, equityGap: CONFIG.equityGap, retentionHigh: CONFIG.retentionHigh, retentionMedium: CONFIG.retentionMedium },
+    country_config: pack("01_Country_Config", 20),
+    offer_recap: pack("Offer Recap Master", 40),
+    salary_proposals: pack("03_Salary_Proposal_Agent", 40),
+    benchmarking: pack("04_Salary_Benchmarking_Agent", 54),
+    increase_planning: pack("05_Salary_Increase_Planning", 40),
+    pay_equity: pack("06_Pay_Equity_Agent", 40),
+    retention_risk: pack("07_Retention_Risk_Agent", 40),
+  });
+}
+
+async function callOpenAI(message) {
+  const r = await fetch("/api/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      message,
+      context: buildAgentContext(),
+      settings: {
+        model: state.agent.model,
+        temperature: state.agent.temperature,
+        maxTokens: state.agent.maxTokens,
+        systemAppend: state.agent.systemAppend,
+      },
+    }),
+  });
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
 
 /* ---------------- Éditions inline (persistées) ---------------- */
 let EDITS = {};
@@ -223,10 +283,122 @@ function kvPairsToCSV(title, sections) {
 }
 
 /* ==================================================================
+   GRAPHIQUES CANVAS (sans dépendance)
+   ================================================================== */
+let CHART_SEQ = 0;
+function chartCanvas(id, height = 240) {
+  return `<canvas id="${id}" class="chart" height="${height}"></canvas>`;
+}
+
+function drawBarChart(id, data, opts = {}) {
+  const c = document.getElementById(id);
+  if (!c || !c.getContext) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth || 600, H = c.height;
+  c.width = W * dpr; c.height = H * dpr;
+  const ctx = c.getContext("2d");
+  ctx.scale(dpr, dpr);
+  ctx.font = "11px Arial";
+  const pad = { l: 46, r: 12, t: 14, b: opts.rotate ? 70 : 26 };
+  const n = data.length;
+  if (!n) { ctx.fillText("Aucune donnée", pad.l, H / 2); return; }
+  const max = Math.max(...data.map((d) => d.value), 1);
+  const bw = (W - pad.l - pad.r) / n;
+  // grille + labels Y
+  ctx.fillStyle = "#9a9a9a";
+  for (let g = 0; g <= 4; g++) {
+    const y = pad.t + (H - pad.t - pad.b) * (1 - g / 4);
+    ctx.strokeStyle = "#efefef";
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+    ctx.fillText(opts.fmt ? opts.fmt(max * g / 4) : Math.round(max * g / 4), 4, y + 4);
+  }
+  data.forEach((d, i) => {
+    const h = (H - pad.t - pad.b) * (d.value / max);
+    const x = pad.l + i * bw + bw * 0.15, y = H - pad.b - h, w = bw * 0.7;
+    ctx.fillStyle = d.color || "#FFCC00";
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = "#000"; ctx.strokeRect(x, y, w, h);
+    ctx.fillStyle = "#000";
+    const label = d.label.length > 12 ? d.label.slice(0, 11) + "…" : d.label;
+    ctx.save();
+    ctx.translate(x, H - pad.b + 6);
+    if (opts.rotate) { ctx.rotate(-Math.PI / 4); ctx.fillText(label, -ctx.measureText(label).width, 18); }
+    else ctx.fillText(label, x, H - 8);
+    ctx.restore();
+  });
+}
+
+function drawDonut(id, data, opts = {}) {
+  const c = document.getElementById(id);
+  if (!c || !c.getContext) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth || 260, H = c.height;
+  c.width = W * dpr; c.height = H * dpr;
+  const ctx = c.getContext("2d");
+  ctx.scale(dpr, dpr);
+  const total = data.reduce((s, d) => s + d.value, 0) || 1;
+  const cx = W / 2 - 60, cy = H / 2, r = Math.min(cx, cy) - 12, ir = r * 0.58;
+  let a = -Math.PI / 2;
+  data.forEach((d) => {
+    const a2 = a + (d.value / total) * Math.PI * 2;
+    ctx.fillStyle = d.color;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy); ctx.arc(cx, cy, r, a, a2); ctx.closePath(); ctx.fill();
+    a = a2;
+  });
+  ctx.fillStyle = "#fff";
+  ctx.beginPath(); ctx.arc(cx, cy, ir, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#000"; ctx.font = "bold 16px Arial"; ctx.textAlign = "center";
+  ctx.fillText(opts.centerLabel || fmtNum(total), cx, cy + 5);
+  ctx.textAlign = "left"; ctx.font = "11px Arial";
+  data.forEach((d, i) => {
+    const y = 22 + i * 20;
+    ctx.fillStyle = d.color; ctx.fillRect(W - 110, y - 9, 12, 12);
+    ctx.fillStyle = "#000";
+    const pct = (d.value / total * 100).toFixed(0) + "%";
+    ctx.fillText(`${d.label} — ${d.value} (${pct})`, W - 94, y + 2);
+  });
+}
+
+function drawScatter(id, points, opts = {}) {
+  const c = document.getElementById(id);
+  if (!c || !c.getContext) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth || 600, H = c.height;
+  c.width = W * dpr; c.height = H * dpr;
+  const ctx = c.getContext("2d");
+  ctx.scale(dpr, dpr);
+  ctx.font = "11px Arial";
+  const pad = { l: 52, r: 14, t: 12, b: 30 };
+  if (!points.length) { ctx.fillText("Aucune donnée", pad.l, H / 2); return; }
+  const xs = points.map((p) => p.x), ys = points.map((p) => p.y);
+  const xmin = Math.min(...xs), xmax = Math.max(...xs), ymin = Math.min(...ys), ymax = Math.max(...ys);
+  const X = (v) => pad.l + (v - xmin) / ((xmax - xmin) || 1) * (W - pad.l - pad.r);
+  const Y = (v) => H - pad.b - (v - ymin) / ((ymax - ymin) || 1) * (H - pad.t - pad.b);
+  for (let g = 0; g <= 4; g++) {
+    const y = pad.t + (H - pad.t - pad.b) * g / 4;
+    ctx.strokeStyle = "#efefef"; ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+    ctx.fillStyle = "#9a9a9a";
+    const yv = ymax - (ymax - ymin) * g / 4;
+    ctx.fillText(opts.fmtY ? opts.fmtY(yv) : yv.toFixed(2), 4, y + 4);
+    const xv = xmin + (xmax - xmin) * g / 4;
+    ctx.fillText(opts.fmtX ? opts.fmtX(xv) : Math.round(xv), pad.l + (W - pad.l - pad.r) * g / 4 - 10, H - 10);
+  }
+  ctx.fillStyle = "#6E6E6E";
+  ctx.fillText(opts.xLabel || "X", W - pad.r - 60, H - 10);
+  ctx.fillText(opts.yLabel || "Y", 4, pad.t + 2);
+  points.forEach((p) => {
+    ctx.fillStyle = p.color || "#FFCC00";
+    ctx.strokeStyle = "#000";
+    ctx.beginPath(); ctx.arc(X(p.x), Y(p.y), 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  });
+}
+
+/* ==================================================================
    VUES
    ================================================================== */
 
-/* ---------- 1. Exec Dashboard ---------- */
+/* ---------- 1. Exec Dashboard (reporting amélioré) ---------- */
 function viewExec() {
   const master = rows("Offer Recap Master");
   const total = master.length;
@@ -245,47 +417,178 @@ function viewExec() {
     { label: "Sous le marché", value: fmtNum(belowMarket), hint: "Market Flag = Below", cls: "warn" },
   ];
 
-  const byReason = {};
-  master.forEach((o) => {
-    const k = o["Reason / Offer Type"] || "n/a";
-    byReason[k] = byReason[k] || { cases: 0, cost: 0 };
-    byReason[k].cases++;
-    byReason[k].cost += num(o["Cost Impact (USD)"]) || 0;
-  });
-  const maxCost = Math.max(...Object.values(byReason).map((r) => r.cost), 1);
-  const mixBars = Object.entries(byReason).sort((a, b) => b[1].cost - a[1].cost).map(([reason, r]) => `
-    <div class="bar-row">
-      <div>${esc(reason)}</div>
-      <div class="bar-track"><div class="bar-fill" style="width:${(r.cost / maxCost * 100).toFixed(1)}%"></div></div>
-      <div class="bar-val">${fmtUSD(r.cost)} · ${r.cases} cas</div>
-    </div>`).join("");
+  const sub = state.reportTab;
+  const subTabs = [["overview", "Vue d'ensemble"], ["analytics", "Analyses"], ["export", "Export"]];
+  const subNav = `<div class="subnav">${subTabs.map(([id, label]) => `<button data-subtab="${id}" class="${sub === id ? "active" : ""}">${label}</button>`).join("")}</div>`;
 
-  const seg = {};
-  master.forEach((o) => { const k = o["Offer Priority"] || "n/a"; seg[k] = (seg[k] || 0) + 1; });
-  const gov = {};
-  master.forEach((o) => { const k = o["Governance Decision"] || "n/a"; gov[k] = (gov[k] || 0) + 1; });
-  const maxSeg = Math.max(...Object.values(seg), 1);
-  const segBars = Object.entries(seg).sort((a, b) => b[1] - a[1]).map(([k, v]) => `
-    <div class="bar-row"><div>${esc(k)}</div>
-      <div class="bar-track"><div class="bar-fill dark" style="width:${(v / maxSeg * 100).toFixed(1)}%"></div></div>
-      <div class="bar-val">${v}</div></div>`).join("");
-  const govRows = Object.entries(gov).map(([k, v]) => `<tr><td>${badgeFor(k)}</td><td class="num">${v}</td></tr>`).join("");
+  let body = "";
+
+  if (sub === "overview") {
+    const byReason = {};
+    master.forEach((o) => {
+      const k = o["Reason / Offer Type"] || "n/a";
+      byReason[k] = byReason[k] || { cases: 0, cost: 0 };
+      byReason[k].cases++;
+      byReason[k].cost += num(o["Cost Impact (USD)"]) || 0;
+    });
+    const maxCost = Math.max(...Object.values(byReason).map((r) => r.cost), 1);
+    const mixBars = Object.entries(byReason).sort((a, b) => b[1].cost - a[1].cost).map(([reason, r]) => `
+      <div class="bar-row">
+        <div>${esc(reason)}</div>
+        <div class="bar-track"><div class="bar-fill" style="width:${(r.cost / maxCost * 100).toFixed(1)}%"></div></div>
+        <div class="bar-val">${fmtUSD(r.cost)} · ${r.cases} cas</div>
+      </div>`).join("");
+
+    const seg = {};
+    master.forEach((o) => { const k = o["Offer Priority"] || "n/a"; seg[k] = (seg[k] || 0) + 1; });
+    const gov = {};
+    master.forEach((o) => { const k = o["Governance Decision"] || "n/a"; gov[k] = (gov[k] || 0) + 1; });
+    const maxSeg = Math.max(...Object.values(seg), 1);
+    const segBars = Object.entries(seg).sort((a, b) => b[1] - a[1]).map(([k, v]) => `
+      <div class="bar-row"><div>${esc(k)}</div>
+        <div class="bar-track"><div class="bar-fill dark" style="width:${(v / maxSeg * 100).toFixed(1)}%"></div></div>
+        <div class="bar-val">${v}</div></div>`).join("");
+    const govRows = Object.entries(gov).map(([k, v]) => `<tr><td>${badgeFor(k)}</td><td class="num">${v}</td></tr>`).join("");
+
+    body = `
+      <div class="cols-2">
+        <div class="card"><h3><span class="accent">Mix des offres par raison</span></h3>${mixBars}</div>
+        <div class="card"><h3><span class="accent">Priorité &amp; gouvernance</span></h3>
+          ${segBars}
+          <div class="table-wrap" style="margin-top:12px"><table class="data">
+            <thead><tr><th>Décision de gouvernance</th><th class="num">Cas</th></tr></thead>
+            <tbody>${govRows}</tbody></table></div>
+        </div>
+      </div>`;
+  }
+
+  if (sub === "analytics") {
+    /* Coût par pays */
+    const byCountry = {};
+    master.forEach((o) => {
+      const k = o.Country || "n/a";
+      byCountry[k] = byCountry[k] || { cost: 0, n: 0, inc: 0 };
+      byCountry[k].cost += num(o["Cost Impact (USD)"]) || 0;
+      byCountry[k].n++;
+      byCountry[k].inc += num(o["Increase %"]) || 0;
+    });
+    const countryData = Object.entries(byCountry).map(([label, v]) => ({ label, value: Math.round(v.cost) })).sort((a, b) => b.value - a.value).slice(0, 12);
+
+    /* Augmentation moyenne par raison */
+    const byReason = {};
+    master.forEach((o) => {
+      const k = o["Reason / Offer Type"] || "n/a";
+      byReason[k] = byReason[k] || { inc: 0, n: 0 };
+      byReason[k].inc += num(o["Increase %"]) || 0;
+      byReason[k].n++;
+    });
+    const reasonData = Object.entries(byReason).map(([label, v]) => ({ label, value: +(v.inc / v.n * 100).toFixed(1) })).sort((a, b) => b.value - a.value);
+
+    /* Donut gouvernance */
+    const gov = {};
+    master.forEach((o) => { const k = o["Governance Decision"] || "n/a"; gov[k] = (gov[k] || 0) + 1; });
+    const govColors = { "Recommend approval": "#1E8E3E", "Reward review required": "#F29900" };
+    const donutData = Object.entries(gov).map(([label, value], i) => ({ label, value, color: govColors[label] || ["#FFCC00", "#1A1A1A", "#2C7BD9", "#D4261A"][i % 4] }));
+
+    /* Scatter risque x augmentation */
+    const points = master.filter((o) => num(o["Retention Risk Score"]) != null && num(o["Increase %"]) != null)
+      .map((o) => ({ x: o["Retention Risk Score"], y: o["Increase %"] * 100, color: o["Retention Category"] === "High" ? "#D4261A" : o["Retention Category"] === "Medium" ? "#F29900" : "#1E8E3E" }));
+
+    /* Position marché par famille */
+    const fam = {};
+    master.forEach((o) => {
+      const k = o["Job Family"] || "n/a";
+      fam[k] = fam[k] || { below: 0, aligned: 0 };
+      if (String(o["Market Flag"]).toLowerCase().includes("below")) fam[k].below++;
+      else fam[k].aligned++;
+    });
+    const famRows = Object.entries(fam).sort((a, b) => (b[1].below / (b[1].below + b[1].aligned)) - (a[1].below / (a[1].below + a[1].aligned)))
+      .map(([label, v]) => { const t = v.below + v.aligned; return `<tr><td>${esc(label)}</td><td class="num">${t}</td><td class="num"><span class="badge warn">${v.below}</span></td><td class="num">${fmtPct(v.below / t, 0)}</td></tr>`; }).join("");
+
+    body = `
+      <div class="cols-2">
+        <div class="card"><h3><span class="accent">Coût total par pays (top 12)</span></h3>
+          ${chartCanvas("ch_country", 260)}</div>
+        <div class="card"><h3><span class="accent">Augmentation moyenne par raison (%)</span></h3>
+          ${chartCanvas("ch_reason", 260)}</div>
+      </div>
+      <div class="cols-2">
+        <div class="card"><h3><span class="accent">Décisions de gouvernance</span></h3>
+          ${chartCanvas("ch_gov", 240)}</div>
+        <div class="card"><h3><span class="accent">Risque de rétention × augmentation proposée</span></h3>
+          ${chartCanvas("ch_scatter", 240)}
+          <p class="section-sub" style="margin:6px 0 0"><span class="badge ok">Low</span> <span class="badge warn">Medium</span> <span class="badge risk">High</span> — augmentation en %</p></div>
+      </div>
+      <div class="card"><h3><span class="accent">Exposition « sous le marché » par job family</span></h3>
+        <div class="table-wrap"><table class="data">
+          <thead><tr><th>Job family</th><th class="num">Cas</th><th class="num">Sous le marché</th><th class="num">% exposé</th></tr></thead>
+          <tbody>${famRows}</tbody></table></div>
+      </div>`;
+
+    setTimeout(() => {
+      drawBarChart("ch_country", countryData, { rotate: true, fmt: (v) => "$" + (v >= 1000 ? (v / 1000).toFixed(0) + "k" : v) });
+      drawBarChart("ch_reason", reasonData, { rotate: true, fmt: (v) => v.toFixed(0) + "%" });
+      drawDonut("ch_gov", donutData, { centerLabel: fmtNum(master.length) + " cas" });
+      drawScatter("ch_scatter", points, { xLabel: "Score de risque rétention →", yLabel: "Augmentation %", fmtY: (v) => v.toFixed(0) + "%", fmtX: (v) => Math.round(v) });
+    }, 0);
+  }
+
+  if (sub === "export") {
+    const masterCols = (SHEET("Offer Recap Master").headers || []).map((h) => ({ key: h, label: h }));
+    const reasonAgg = {};
+    master.forEach((o) => {
+      const k = o["Reason / Offer Type"] || "n/a";
+      reasonAgg[k] = reasonAgg[k] || { "Reason / Offer Type": k, "Cas": 0, "Coût total (USD)": 0, "Augmentation moyenne %": 0 };
+      reasonAgg[k]["Cas"]++;
+      reasonAgg[k]["Coût total (USD)"] += num(o["Cost Impact (USD)"]) || 0;
+      reasonAgg[k]["Augmentation moyenne %"] += num(o["Increase %"]) || 0;
+    });
+    Object.values(reasonAgg).forEach((r) => { r["Augmentation moyenne %"] = +(r["Augmentation moyenne %"] / r["Cas"]).toFixed(4); });
+
+    const reports = [
+      { id: "rep_master", label: "Offer Recap Master — toutes les lignes", file: "Offer_Recap_Master", objects: master, cols: masterCols },
+      { id: "rep_reason", label: "Synthèse par raison d'offre", file: "Synthese_Raisons", objects: Object.values(reasonAgg), cols: [{ key: "Reason / Offer Type", label: "Raison" }, { key: "Cas", label: "Cas" }, { key: "Coût total (USD)", label: "Coût total (USD)" }, { key: "Augmentation moyenne %", label: "Augmentation moyenne %" }] },
+      { id: "rep_priority", label: "Cas haute priorité", file: "High_Priority", objects: master.filter((o) => o["Offer Priority"] === "High"), cols: masterCols },
+      { id: "rep_equity", label: "Flags pay equity (sous-paiement)", file: "Equity_Flags", objects: master.filter((o) => String(o["Pay Equity Flag"] || "").includes("underpay")), cols: masterCols },
+      { id: "rep_market", label: "Cas sous le marché", file: "Below_Market", objects: master.filter((o) => String(o["Market Flag"] || "").includes("Below")), cols: masterCols },
+      { id: "rep_retention", label: "Rétention High (Offer Recap)", file: "Retention_High", objects: master.filter((o) => o["Retention Category"] === "High"), cols: masterCols },
+    ];
+
+    body = `
+      <div class="card"><h3><span class="accent">Rapports prêts à exporter (CSV)</span></h3>
+        <div class="report-list">${reports.map((r) => `
+          <div class="report-item">
+            <div><strong>${esc(r.label)}</strong><br><span class="section-sub" style="margin:0">${r.objects.length} ligne(s)</span></div>
+            <div>
+              <button class="btn btn-small" data-report="${r.id}">Télécharger CSV</button>
+              <button class="btn btn-small" data-report-preview="${r.id}">Aperçu</button>
+            </div>
+          </div>`).join("")}
+        </div>
+      </div>
+      <div id="reportPreview"></div>`;
+
+    setTimeout(() => {
+      document.querySelectorAll("[data-report]").forEach((b) => b.addEventListener("click", () => {
+        const r = reports.find((x) => x.id === b.dataset.report);
+        if (r) downloadCSV(`MTN_${r.file}_${new Date().toISOString().slice(0, 10)}.csv`, toCSV(r.objects, r.cols));
+      }));
+      document.querySelectorAll("[data-report-preview]").forEach((b) => b.addEventListener("click", () => {
+        const r = reports.find((x) => x.id === b.dataset.reportPreview);
+        const pv = document.getElementById("reportPreview");
+        if (r && pv) pv.innerHTML = `<div class="card"><h3><span class="accent">${esc(r.label)} — aperçu (25 premières lignes)</span></h3>${dataTable(r.objects.slice(0, 25), r.cols)}</div>`;
+      }));
+    }, 0);
+  }
 
   return `
     <div class="section-title"><h2>Executive Dashboard</h2><span class="tag">MTN Group · Salary Offer Recap</span></div>
-    <p class="section-sub">Portefeuille des cas d'offre actifs — sortie intégrée des 5 agents Reward (données synthétiques, chargées depuis Excel).</p>
+    <p class="section-sub">Reporting exécutif — syntèse des cas d'offre, analyses et exports (données synthétiques, chargées depuis Excel).</p>
     <div class="kpi-grid">${kpis.map((k) => `
       <div class="kpi ${k.cls || ""}"><div class="label">${esc(k.label)}</div><div class="value">${k.value}</div><div class="hint">${esc(k.hint)}</div></div>`).join("")}
     </div>
-    <div class="cols-2">
-      <div class="card"><h3><span class="accent">Mix des offres par raison</span></h3>${mixBars}</div>
-      <div class="card"><h3><span class="accent">Priorité &amp; gouvernance</span></h3>
-        ${segBars}
-        <div class="table-wrap" style="margin-top:12px"><table class="data">
-          <thead><tr><th>Décision de gouvernance</th><th class="num">Cas</th></tr></thead>
-          <tbody>${govRows}</tbody></table></div>
-      </div>
-    </div>`;
+    ${subNav}
+    ${body}`;
 }
 
 /* ---------- 2. Offer Decision Card ---------- */
@@ -665,13 +968,34 @@ function viewCopilot() {
     </div>`).join("");
 
   return `
-    <div class="section-title"><h2>Agent 6 — Reward Business Partner Copilot</h2><span class="tag">Q&amp;A gouverné</span></div>
-    <p class="section-sub">Posez une question en langage naturel : réponses instantanées conformes aux politiques Reward MTN et aux données chargées.</p>
+    <div class="section-title"><h2>Agent 6 — Reward Business Partner Copilot</h2><span class="tag">${state.agent.useAI ? "OpenAI · " + esc(state.agent.model) : "Mode local"}</span></div>
+    <p class="section-sub">Agent conversationnel connecté à OpenAI (clé gérée côté serveur Vercel) avec contexte Reward MTN. Sans clé/API, bascule automatique sur le moteur local. Paramètres ajustables ci-dessous.</p>
     <div class="copilot-ask">
       <input id="copilotInput" type="text" placeholder="Ex. : Quel budget pour amener tous les employés à 90% de compa-ratio ?">
       <button class="btn btn-dark" id="copilotBtn">Demander</button>
+      <button class="btn" id="agentSettingsBtn" title="Paramètres de l'agent">Paramètres</button>
     </div>
-    <div class="copilot-answer" id="copilotAnswer">${state.copilotAnswer || "Posez une question ci-dessus, ou parcourez les scénarios types ci-dessous."}</div>
+    <div class="copilot-answer" id="copilotAnswer">${state.copilotAnswer || "Posez une question ci-dessus — les exemples du dataset Q&A sont ci-dessous."}</div>
+    <div class="agent-settings" id="agentSettings" style="display:none">
+      <div class="config-panel">
+        <h3><span class="accent">Paramètres de l'agent</span></h3>
+        <label>Modèle OpenAI</label>
+        <select data-agent="model">${["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "gpt-3.5-turbo"].map((m) => `<option value="${m}" ${state.agent.model === m ? "selected" : ""}>${m}</option>`).join("")}</select>
+        <label>Température (0–2)</label>
+        <input type="number" min="0" max="2" step="0.1" data-agent="temperature" value="${state.agent.temperature}">
+        <label>Tokens max (réponse)</label>
+        <input type="number" min="100" max="4000" step="100" data-agent="maxTokens" value="${state.agent.maxTokens}">
+        <label>Utiliser OpenAI (sinon moteur local)</label>
+        <select data-agent="useAI"><option value="true" ${state.agent.useAI ? "selected" : ""}>Oui</option><option value="false" ${!state.agent.useAI ? "selected" : ""}>Non</option></select>
+        <label>Instructions additionnelles (prompt système)</label>
+        <input type="text" data-agent="systemAppend" value="${esc(state.agent.systemAppend)}" placeholder="Ex. : réponds toujours avec un tableau">
+        <div class="config-actions">
+          <button class="btn btn-dark" id="saveAgent">Enregistrer</button>
+          <button class="btn" id="resetAgent">Réinitialiser</button>
+        </div>
+        <p class="section-sub" style="margin-top:8px">La clé OPENAI_API_KEY est lue côté serveur (env Vercel) — jamais exposée au navigateur.</p>
+      </div>
+    </div>
     <h3 style="margin:18px 0 10px">Scénarios types (dataset Q&amp;A)</h3>
     <div class="qa-grid">${cards}</div>`;
 }
@@ -972,6 +1296,10 @@ function attachHandlers(tabId) {
 
   const view = document.getElementById("view");
 
+  // Sous-onglets Reporting
+  view.querySelectorAll("[data-subtab]").forEach((b) =>
+    b.addEventListener("click", () => { state.reportTab = b.dataset.subtab; render(); }));
+
   // Filtres
   view.querySelectorAll("[data-f]").forEach((el) => {
     el.addEventListener("input", () => {
@@ -1056,12 +1384,50 @@ function attachHandlers(tabId) {
   const printPerson = document.getElementById("printPerson");
   if (printPerson) printPerson.addEventListener("click", () => window.print());
 
-  // Copilot
+  // Copilot — agent conversationnel (OpenAI avec fallback local)
   const cBtn = document.getElementById("copilotBtn");
   const cIn = document.getElementById("copilotInput");
-  const ask = () => { if (cIn.value.trim()) { state.copilotAnswer = copilotAnswer(cIn.value.trim()); render(); } };
+  const cOut = document.getElementById("copilotAnswer");
+  const ask = async () => {
+    const q = cIn.value.trim();
+    if (!q) return;
+    cOut.innerHTML = `<span class="badge info">OpenAI · ${esc(state.agent.model)}</span> Analyse du dossier de données…`;
+    if (state.agent.useAI) {
+      try {
+        const r = await callOpenAI(q);
+        state.copilotAnswer = `${esc(r.answer)}<div class="agent-meta">Réponse générée par ${esc(r.model || state.agent.model)} (OpenAI) — données synthétiques.</div>`;
+      } catch (e) {
+        state.copilotAnswer = `<span class="badge warn">OpenAI indisponible</span> Bascule sur le moteur local.<br>${copilotAnswer(q)}<div class="agent-meta">Erreur : ${esc(e.message)}</div>`;
+      }
+    } else {
+      state.copilotAnswer = copilotAnswer(q) + `<div class="agent-meta">Moteur local (OpenAI désactivé dans les paramètres).</div>`;
+    }
+    render();
+  };
   if (cBtn) cBtn.addEventListener("click", ask);
   if (cIn) cIn.addEventListener("keydown", (e) => { if (e.key === "Enter") ask(); });
+
+  // Paramètres de l'agent
+  const panel = document.getElementById("agentSettings");
+  const toggleBtn = document.getElementById("agentSettingsBtn");
+  if (toggleBtn && panel) toggleBtn.addEventListener("click", () => {
+    panel.style.display = panel.style.display === "none" ? "block" : "none";
+  });
+  const saveAgentBtn = document.getElementById("saveAgent");
+  if (saveAgentBtn) saveAgentBtn.addEventListener("click", () => {
+    document.querySelectorAll("[data-agent]").forEach((el) => {
+      const k = el.dataset.agent;
+      state.agent[k] = k === "useAI" ? el.value === "true" : (k === "systemAppend" || k === "model" ? el.value : parseFloat(el.value));
+    });
+    saveAgentSettings();
+    render();
+  });
+  const resetAgentBtn = document.getElementById("resetAgent");
+  if (resetAgentBtn) resetAgentBtn.addEventListener("click", () => {
+    state.agent = structuredClone(DEFAULT_AGENT);
+    saveAgentSettings();
+    render();
+  });
 
   // Config
   const saveBtn = document.getElementById("saveConfig");
@@ -1198,11 +1564,20 @@ document.addEventListener("drop", (e) => {
 
 /* ---------------- Démarrage ---------------- */
 if (typeof location !== "undefined" && location.hash) {
-  const h = location.hash.slice(1);
-  if (TABS.some((t) => t.id === h)) state.tab = h;
+  const raw = location.hash.slice(1);
+  const [id, sub] = raw.split("-");
+  if (TABS.some((t) => t.id === id)) {
+    state.tab = id;
+    if (id === "exec" && ["overview", "analytics", "export"].includes(sub)) state.reportTab = sub;
+  }
   window.addEventListener("hashchange", () => {
-    const id = location.hash.slice(1);
-    if (TABS.some((t) => t.id === id)) { state.tab = id; render(); }
+    const r = location.hash.slice(1);
+    const [i, s] = r.split("-");
+    if (TABS.some((t) => t.id === i)) {
+      state.tab = i;
+      if (i === "exec" && ["overview", "analytics", "export"].includes(s)) state.reportTab = s;
+      render();
+    }
   });
 }
 render();

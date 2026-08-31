@@ -137,5 +137,24 @@ check("config persistée", localStorageStub.getItem("mtnRewardConfig").includes(
 const planHtml = run(`(TABS.find(x=>x.id==="planning").view)()`);
 check("planning reflète le seuil 95%", planHtml.includes("95%"));
 
+// 11. Agent conversationnel — paramétrage
+console.log("\n== Agent conversationnel ==");
+check("settings par défaut", run(`state.agent.model`) === "gpt-4o-mini" && run(`state.agent.useAI`) === true);
+run(`state.agent.useAI = false;`);
+const copHtml = run(`(TABS.find(x=>x.id==="copilot").view)()`);
+check("badge 'Mode local' quand useAI=false", copHtml.includes("Mode local"));
+check("panneau paramètres présent", copHtml.includes("data-agent=") && copHtml.includes("gpt-4o-mini"));
+run(`state.agent.useAI = true;`);
+check("contexte agent construit", run(`buildAgentContext()`).includes("offer_recap") && run(`JSON.parse(buildAgentContext()).config.targetCompa`) === 0.95);
+run(`CONFIG.targetCompa = 0.90; saveConfig();`);
+
+// 12. Reporting — sous-onglets
+console.log("\n== Reporting analytique ==");
+const anaHtml = run(`state.reportTab="analytics"; (TABS.find(x=>x.id==="exec").view)()`);
+check("canvas analytics générés", anaHtml.includes("ch_country") && anaHtml.includes("ch_gov") && anaHtml.includes("ch_scatter"));
+const expHtml = run(`state.reportTab="export"; (TABS.find(x=>x.id==="exec").view)()`);
+check("6 rapports prêts à exporter", (expHtml.match(/data-report="/g) || []).length === 6, (expHtml.match(/data-report="/g) || []).length + " rapports");
+run(`state.reportTab="overview";`);
+
 console.log("\n" + (failures ? `${failures} ÉCHEC(S)` : "TOUS LES TESTS PASSENT"));
 process.exit(failures ? 1 : 0);
