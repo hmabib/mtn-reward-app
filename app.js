@@ -17,6 +17,7 @@ const state = {
   filters: {},          // tabId -> {search, country, family}
   sort: {},             // tabId -> {key, dir: 1|-1}
   copilotAnswer: null,
+  chat: [],             // fil de conversation : {role:"user"|"assistant", html, text}
   agent: null,          // initialisé après DEFAULT_AGENT
 };
 
@@ -81,12 +82,18 @@ function buildAgentContext() {
   });
 }
 
+/* Historique envoye au modele : les tours precedents, en texte brut. */
+function chatHistory(maxTurns = 10) {
+  return state.chat.slice(-maxTurns * 2).map((m) => ({ role: m.role, content: m.text }));
+}
+
 async function callOpenAI(message) {
   const r = await fetch("/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       message,
+      history: chatHistory(),
       context: buildAgentContext(),
       settings: {
         model: state.agent.model,
@@ -894,6 +901,103 @@ function viewRetention() {
     ${dataTable(filtered, RETENTION_COLS, { tab: "retention", editable: true, rowKey: "Risk ID", sheetName: "07_Retention_Risk_Agent" })}`;
 }
 
+/* ---------- Rendu Markdown (réponses OpenAI) ----------
+   Le texte est échappé AVANT toute transformation : tout le balisage produit
+   vient de ce moteur, jamais du contenu renvoyé par le modèle. */
+
+function mdInline(s) {
+  const codes = [];
+  let t = String(s).replace(/`([^`]+)`/g, (m, c) => { codes.push(c); return "%%MDC" + (codes.length - 1) + "%%"; });
+  t = t
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/__([^_]+)__/g, "<strong>$1</strong>")
+    .replace(/(^|[^\w*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
+    .replace(/~~([^~]+)~~/g, "<del>$1</del>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  return t.replace(/%%MDC(\d+)%%/g, (m, n) => `<code>${codes[+n]}</code>`);
+}
+
+function mdToHtml(src) {
+  if (src == null || src === "") return "";
+  let text = String(src).replace(/\r\n?/g, "\n");
+
+  // Blocs de code mis de côté avant échappement
+  const fences = [];
+  text = text.replace(/```[ \t]*[\w-]*\n?([\s\S]*?)```/g, (m, code) => {
+    fences.push(code.replace(/\n+$/, ""));
+    return "%%MDF" + (fences.length - 1) + "%%";
+  });
+
+  text = esc(text);
+
+  const lines = text.split("\n");
+  const out = [];
+  const stack = [];
+  const closeAll = () => {
+    while (stack.length) { const f = stack.pop(); out.push(`</${f.tag}>`); if (f.nested) out.push("</li>"); }
+  };
+  const isBlock = (l) => !l.trim() || /^(#{1,6})\s/.test(l) || /^\s*([-*+]|\d+[.)])\s/.test(l)
+    || /^\s*\|/.test(l) || /^%%MDF\d+%%$/.test(l) || /^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(l);
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    const fm = line.match(/^%%MDF(\d+)%%$/);
+    if (fm) { closeAll(); out.push(`<pre><code>${esc(fences[+fm[1]])}</code></pre>`); i++; continue; }
+
+    if (!line.trim()) { closeAll(); i++; continue; }
+
+    // Tableau : ligne d'en-tête suivie d'une ligne de séparation
+    if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+      closeAll();
+      const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+      const head = cells(line);
+      i += 2;
+      const body = [];
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) { body.push(cells(lines[i])); i++; }
+      out.push(`<div class="table-wrap"><table class="data"><thead><tr>${head.map((h) => `<th>${mdInline(h)}</th>`).join("")}</tr></thead><tbody>${body.map((r) => `<tr>${r.map((c) => `<td>${mdInline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`);
+      continue;
+    }
+
+    const h = line.match(/^(#{1,6})\s+(.*)$/);
+    if (h) { closeAll(); const lv = Math.min(h[1].length + 2, 6); out.push(`<h${lv}>${mdInline(h[2].trim())}</h${lv}>`); i++; continue; }
+
+    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) { closeAll(); out.push("<hr>"); i++; continue; }
+
+    const bq = line.match(/^\s*&gt;\s?(.*)$/);
+    if (bq) { closeAll(); out.push(`<blockquote>${mdInline(bq[1])}</blockquote>`); i++; continue; }
+
+    // Listes, imbriquées par indentation (2 espaces = un niveau)
+    const li = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+    if (li) {
+      const depth = Math.floor(li[1].replace(/\t/g, "  ").length / 2) + 1;
+      const tag = /\d/.test(li[2]) ? "ol" : "ul";
+      const pop = () => { const f = stack.pop(); out.push(`</${f.tag}>`); if (f.nested) out.push("</li>"); };
+      while (stack.length > depth) pop();
+      if (stack.length === depth && stack[stack.length - 1].tag !== tag) pop();
+      while (stack.length < depth) {
+        const nested = stack.length > 0;
+        // La sous-liste appartient au <li> precedent : on rouvre celui-ci.
+        if (nested && out.length && out[out.length - 1].endsWith("</li>")) {
+          out[out.length - 1] = out[out.length - 1].slice(0, -5);
+        }
+        out.push(`<${tag}>`); stack.push({ tag, nested });
+      }
+      out.push(`<li>${mdInline(li[3].trim())}</li>`);
+      i++; continue;
+    }
+
+    // Paragraphe : lignes consécutives regroupées
+    closeAll();
+    const buf = [];
+    while (i < lines.length && !isBlock(lines[i])) { buf.push(lines[i].trim()); i++; }
+    out.push(`<p>${mdInline(buf.join("<br>"))}</p>`);
+  }
+  closeAll();
+  return out.join("");
+}
+
 /* ---------- 8. Reward Copilot ---------- */
 
 /* ===== Moteur NLP léger ===== */
@@ -1096,15 +1200,25 @@ function viewCopilot() {
       <div class="expected"><strong>Règle de gouvernance :</strong> ${esc(c["Governance Rule Applied"])}</div>
     </div>`).join("");
 
+  const thread = state.chat.length
+    ? state.chat.map((m) => m.role === "user"
+        ? `<div class="msg msg-user"><div class="msg-who">Vous</div><div class="msg-body">${esc(m.text)}</div></div>`
+        : `<div class="msg msg-bot"><div class="msg-who">Copilot</div><div class="msg-body">${m.html}</div></div>`).join("")
+    : `<div class="chat-empty">Posez une question — le Copilot garde le fil de la conversation, vous pouvez donc enchaîner (« et au Ghana ? », « détaille le premier »). Les exemples du dataset Q&amp;A sont plus bas.</div>`;
+
   return `
     <div class="section-title"><h2>Agent 6 — Reward Business Partner Copilot</h2><span class="tag">${state.agent.useAI ? "OpenAI · " + esc(state.agent.model) : "Mode local"}</span></div>
     <p class="section-sub">Agent conversationnel connecté à OpenAI (clé gérée côté serveur Vercel) avec contexte Reward MTN. Sans clé/API, bascule automatique sur le moteur local. Paramètres ajustables ci-dessous.</p>
+    <div class="chat-head">
+      <span class="chat-count">${state.chat.length ? Math.ceil(state.chat.length / 2) + " échange(s)" : "Nouvelle conversation"}</span>
+      <button class="btn btn-small" id="resetChat" ${state.chat.length ? "" : "disabled"}>Effacer la conversation</button>
+    </div>
+    <div class="chat-thread" id="chatThread">${thread}</div>
     <div class="copilot-ask">
       <input id="copilotInput" type="text" placeholder="Ex. : Quel budget pour amener tous les employés à 90% de compa-ratio ?">
-      <button class="btn btn-dark" id="copilotBtn">Demander</button>
+      <button class="btn btn-dark" id="copilotBtn">Envoyer</button>
       <button class="btn" id="agentSettingsBtn" title="Paramètres de l'agent">Paramètres</button>
     </div>
-    <div class="copilot-answer" id="copilotAnswer">${state.copilotAnswer || "Posez une question ci-dessus — les exemples du dataset Q&A sont ci-dessous."}</div>
     <div class="agent-settings" id="agentSettings" style="display:none">
       <div class="config-panel">
         <h3><span class="accent">Paramètres de l'agent</span></h3>
@@ -1125,7 +1239,7 @@ function viewCopilot() {
         <p class="section-sub" style="margin-top:8px">La clé OPENAI_API_KEY est lue côté serveur (env Vercel) — jamais exposée au navigateur.</p>
       </div>
     </div>
-    <h3 style="margin:18px 0 10px">Scénarios types (dataset Q&amp;A) <span class="section-sub" style="font-size:.75rem">— cliquez une carte pour charger la question</span></h3>
+    <h3 style="margin:18px 0 10px">Scénarios types (dataset Q&amp;A) <span class="section-sub" style="font-size:.75rem">— cliquez une carte pour lancer la question</span></h3>
     <div class="qa-grid">${cards}</div>`;
 }
 
@@ -1529,19 +1643,42 @@ function attachHandlers(tabId) {
   const ask = async () => {
     const q = cIn.value.trim();
     if (!q) return;
-    cOut.innerHTML = `<span class="badge info">OpenAI · ${esc(state.agent.model)}</span> Analyse du dossier de données…`;
+    cIn.value = "";
+    state.chat.push({ role: "user", text: q, html: esc(q) });
+    if (cOut) cOut.innerHTML = "";
+    render();
+
+    const pending = document.getElementById("chatThread");
+    if (pending) {
+      pending.insertAdjacentHTML("beforeend", `<div class="msg msg-bot"><div class="msg-who">Copilot</div><div class="msg-body"><span class="badge info">${state.agent.useAI ? "OpenAI · " + esc(state.agent.model) : "Moteur local"}</span> Analyse du dossier de données…</div></div>`);
+      pending.scrollTop = pending.scrollHeight;
+    }
+
+    let html, text;
     if (state.agent.useAI) {
       try {
         const r = await callOpenAI(q);
-        state.copilotAnswer = `${esc(r.answer)}<div class="agent-meta">Réponse générée par ${esc(r.model || state.agent.model)} (OpenAI) — données synthétiques.</div>`;
+        text = r.answer;
+        html = mdToHtml(r.answer) + `<div class="agent-meta">Réponse générée par ${esc(r.model || state.agent.model)} (OpenAI) — données synthétiques.</div>`;
       } catch (e) {
-        state.copilotAnswer = `<span class="badge warn">OpenAI indisponible</span> Bascule sur le moteur local.<br>${copilotAnswer(q)}<div class="agent-meta">Erreur : ${esc(e.message)}</div>`;
+        const local = copilotAnswer(q);
+        text = "[moteur local] " + q;
+        html = `<span class="badge warn">OpenAI indisponible</span> Bascule sur le moteur local.<br>${local}<div class="agent-meta">Erreur : ${esc(e.message)}</div>`;
       }
     } else {
-      state.copilotAnswer = copilotAnswer(q) + `<div class="agent-meta">Moteur local (OpenAI désactivé dans les paramètres).</div>`;
+      const local = copilotAnswer(q);
+      text = "[moteur local] " + q;
+      html = local + `<div class="agent-meta">Moteur local (OpenAI désactivé dans les paramètres).</div>`;
     }
+    state.chat.push({ role: "assistant", text, html });
     render();
+    const th = document.getElementById("chatThread");
+    if (th) th.scrollTop = th.scrollHeight;
   };
+
+  const rc = document.getElementById("resetChat");
+  if (rc) rc.addEventListener("click", () => { state.chat = []; state.copilotAnswer = null; render(); });
+
   if (cBtn) cBtn.addEventListener("click", ask);
   if (cIn) cIn.addEventListener("keydown", (e) => { if (e.key === "Enter") ask(); });
 

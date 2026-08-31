@@ -23,6 +23,13 @@ module.exports = async (req, res) => {
   const context = String((body && body.context) || "").slice(0, 60000);
   const settings = (body && body.settings) || {};
 
+  // Historique de conversation : tours precedents, bornes et assainis.
+  const rawHistory = Array.isArray(body && body.history) ? body.history : [];
+  const history = rawHistory
+    .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim())
+    .slice(-20)
+    .map((m) => ({ role: m.role, content: String(m.content).slice(0, 4000) }));
+
   if (!message) return res.status(400).json({ error: "Message vide." });
 
   const model = typeof settings.model === "string" && settings.model ? settings.model : "gpt-4o-mini";
@@ -35,7 +42,9 @@ module.exports = async (req, res) => {
     "Ne cite que des chiffres présents dans le dossier. Si une donnée manque, dis-le clairement. " +
     "Rappelle les règles de gouvernance pertinentes (approbation Finance/Reward/Comité, seuils configurés). " +
     "Les données sont synthétiques (entraînement), signale-le si utile. " +
-    "Structure ta réponse en puces courtes quand c'est utile." +
+    "Structure ta réponse en puces courtes quand c'est utile. " +
+    "Tu es dans une conversation : tiens compte des messages précédents. Si l'utilisateur enchaîne "  +
+    "(« et au Ghana ? », « détaille le premier »), reprends le sujet en cours sans le lui redemander." +
     (settings.systemAppend ? " " + String(settings.systemAppend).slice(0, 1000) : "");
 
   try {
@@ -48,7 +57,9 @@ module.exports = async (req, res) => {
         max_tokens: maxTokens,
         messages: [
           { role: "system", content: systemPrompt },
-          { role: "user", content: `DOSSIER DE DONNÉES (JSON) :\n${context}\n\nQUESTION :\n${message}` },
+          { role: "system", content: `DOSSIER DE DONNÉES (JSON) :\n${context}` },
+          ...history,
+          { role: "user", content: message },
         ],
       }),
     });

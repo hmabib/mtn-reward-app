@@ -162,6 +162,51 @@ check("intent equity + %", ent4.intent === "equity" && Math.abs(ent4.pct - 0.10)
 const nlpOut = run(`copilotNLP("employés plus de 10% sous la médiane à Rwanda")`);
 check("réponse NLP equity avec chips", nlpOut.includes("nlp-chips") && nlpOut.includes("Intention : equity"), nlpOut.slice(0, 90));
 
+// 11c. Markdown — rendu des réponses OpenAI
+console.log("\n== Markdown ==");
+const mdBold = run(`mdToHtml("Voici **Mariama Adebayo** en gras.")`);
+check("gras", mdBold.includes("<strong>Mariama Adebayo</strong>"), mdBold);
+
+const mdList = run(`mdToHtml("Liste :\\n- **Mariama**\\n  - **Pays** : Congo B\\n  - **Niveau** : Manager\\n- **Zainab**")`);
+check("liste imbriquée dans le <li> parent", mdList.includes("<li><strong>Mariama</strong><ul>") && mdList.includes("<li><strong>Pays</strong> : Congo B</li>") && mdList.includes("</ul></li><li><strong>Zainab</strong></li></ul>"), mdList);
+
+const mdPara = run(`mdToHtml("Ligne un.\\n\\nLigne deux.")`);
+check("paragraphes séparés", mdPara === "<p>Ligne un.</p><p>Ligne deux.</p>", mdPara);
+
+const mdHead = run(`mdToHtml("## Gouvernance\\nTexte.")`);
+check("titre", mdHead.includes("<h4>Gouvernance</h4>") && mdHead.includes("<p>Texte.</p>"), mdHead);
+
+const mdTable = run(`mdToHtml("| Pays | Coût |\\n| --- | --- |\\n| Ghana | 12 |")`);
+check("tableau markdown", mdTable.includes("<table class=\"data\">") && mdTable.includes("<th>Pays</th>") && mdTable.includes("<td>Ghana</td>"), mdTable.slice(0, 80));
+
+const mdCode = run(`mdToHtml("Avant\\n\\n\\u0060\\u0060\\u0060js\\nconst x = 1;\\n\\u0060\\u0060\\u0060")`);
+check("bloc de code", mdCode.includes("<pre><code>const x = 1;</code></pre>"), mdCode);
+
+const mdXss = run(`mdToHtml("<img src=x onerror=alert(1)> et **gras**")`);
+check("HTML du modèle neutralisé", !mdXss.includes("<img") && mdXss.includes("&lt;img") && mdXss.includes("<strong>gras</strong>"), mdXss);
+
+const mdLink = run(`mdToHtml("Voir [la doc](https://example.com/x) ici.")`);
+check("lien", mdLink.includes('href="https://example.com/x"') && mdLink.includes('rel="noopener noreferrer"'), mdLink);
+
+// 11d. Conversation — fil et historique
+console.log("\n== Conversation ==");
+run(`state.chat = [];`);
+check("fil vide au départ", run(`(TABS.find(x=>x.id==="copilot").view)()`).includes("Nouvelle conversation"));
+run(`state.chat.push({role:"user", text:"budget compa Ghana", html:"budget compa Ghana"});`);
+run(`state.chat.push({role:"assistant", text:"reponse A", html:"<p>reponse A</p>"});`);
+run(`state.chat.push({role:"user", text:"et au Nigeria ?", html:"et au Nigeria ?"});`);
+run(`state.chat.push({role:"assistant", text:"reponse B", html:"<p>reponse B</p>"});`);
+const chatHtml = run(`(TABS.find(x=>x.id==="copilot").view)()`);
+check("fil rendu (2 échanges)", chatHtml.includes("2 échange(s)") && chatHtml.includes("msg-user") && chatHtml.includes("msg-bot"), "");
+check("question et réponse présentes", chatHtml.includes("et au Nigeria ?") && chatHtml.includes("reponse B"));
+const hist = run(`chatHistory()`);
+check("historique envoyé au modèle — 4 messages ordonnés",
+  hist.length === 4 && hist[0].role === "user" && hist[1].role === "assistant" && hist[3].content === "reponse B",
+  JSON.stringify(hist.map((h) => h.role)));
+const histCap = run(`chatHistory(1)`);
+check("historique borné au dernier échange", histCap.length === 2 && histCap[0].content === "et au Nigeria ?", JSON.stringify(histCap.length));
+run(`state.chat = [];`);
+
 // 12. Reporting — sous-onglets
 console.log("\n== Reporting analytique ==");
 const anaHtml = run(`state.reportTab="analytics"; (TABS.find(x=>x.id==="exec").view)()`);
