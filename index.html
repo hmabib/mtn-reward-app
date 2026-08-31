@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MTN Group — AI Reward Agent Suite</title>
+<link rel="stylesheet" href="styles.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 60'%3E%3Cellipse cx='50' cy='30' rx='46' ry='26' fill='none' stroke='%23000' stroke-width='7'/%3E%3C/svg%3E">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 120 64" aria-label="MTN">
+      <ellipse cx="60" cy="32" rx="54" ry="27" fill="none" stroke="#000" stroke-width="7"/>
+      <text x="60" y="42" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="900" font-size="26" fill="#000">MTN</text>
+    </svg>
+    <div class="brand-txt">
+      <h1>AI Reward Agent Suite</h1>
+      <p>MTN Group · Salary Proposal · Benchmarking · Planning · Equity · Retention · Copilot</p>
+    </div>
+  </div>
+  <div class="topbar-actions">
+    <span id="dataSource" class="data-source" title="Source des données"></span>
+    <label class="btn btn-dark" for="xlsxUpload">Charger un Excel</label>
+    <input type="file" id="xlsxUpload" accept=".xlsx,.xls" hidden>
+  </div>
+</header>
+
+<nav id="mainNav" class="mainnav" aria-label="Navigation principale"></nav>
+
+<div id="dropZone" class="dropzone">
+  <p>Déposez un classeur Excel (.xlsx) pour recharger les données — ou utilisez « Charger un Excel ».</p>
+</div>
+
+<main id="view" class="view" tabindex="-1"></main>
+
+<footer class="footer">
+  <p><strong>Note de gouvernance :</strong> toutes les données sont synthétiques (entraînement / évaluation). Aucune donnée réelle d'employé MTN. Données chargées depuis Excel via <code>build_data.py</code> ou chargement direct dans le navigateur.</p>
+  <p id="generatedAt" class="muted"></p>
+</footer>
+
+<script src="assets/xlsx.full.min.js"></script>
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,141 @@
+// Harnais de test Node : DOM simulé + chargement data.js + app.js + tests des vues
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+const elements = {};
+function makeEl(id) {
+  return {
+    id, innerHTML: "", textContent: "", value: "", style: {},
+    dataset: {}, classList: { add() {}, remove() {}, toggle() {} },
+    addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; },
+    focus() {}, setSelectionRange() {}, appendChild() {}, click() {},
+  };
+}
+const documentStub = {
+  getElementById(id) { return elements[id] || (elements[id] = makeEl(id)); },
+  querySelectorAll() { return []; },
+  createElement() { return makeEl("dyn-" + Math.random()); },
+  addEventListener() {},
+};
+
+const localStorageStub = { _s: {}, getItem(k) { return this._s[k] ?? null; }, setItem(k, v) { this._s[k] = v; }, removeItem(k) { delete this._s[k]; } };
+
+const sandbox = {
+  console, document: documentStub, localStorage: localStorageStub,
+  window: {}, alert: (m) => console.log("[alert]", m),
+  FileReader: function () {}, structuredClone: global.structuredClone,
+  Blob: function () {}, URL: { createObjectURL: () => "blob:x", revokeObjectURL: () => {} },
+  setTimeout,
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+
+vm.runInContext(fs.readFileSync(path.join(__dirname, "assets/xlsx.full.min.js"), "utf8"), sandbox, { filename: "xlsx.js" });
+console.log("XLSX chargé:", typeof sandbox.XLSX !== "undefined" ? "OK" : "ABSENT");
+
+vm.runInContext(fs.readFileSync(path.join(__dirname, "data.js"), "utf8"), sandbox, { filename: "data.js" });
+vm.runInContext(fs.readFileSync(path.join(__dirname, "app.js"), "utf8"), sandbox, { filename: "app.js" });
+
+let failures = 0;
+const check = (name, cond, extra = "") => {
+  console.log((cond ? "  PASS " : "  FAIL ") + name + (extra ? " — " + extra : ""));
+  if (!cond) failures++;
+};
+const run = (code) => vm.runInContext(code, sandbox);
+
+// 1. Toutes les vues rendent du HTML non vide
+console.log("\n== Rendu des vues ==");
+const tabs = ["exec", "decision", "person", "proposal", "benchmark", "planning", "equity", "retention", "copilot", "employees", "config", "dict", "sources"];
+for (const t of tabs) {
+  let html = "", err = null;
+  try { html = run(`state.tab="${t}"; (TABS.find(x=>x.id==="${t}").view)()`); } catch (e) { err = e; }
+  check(`vue ${t}`, !err && typeof html === "string" && html.length > 200, err ? err.message : html.length + " chars");
+}
+
+// 2. Cohérence des données
+console.log("\n== Cohérence des données ==");
+const master = run(`rows("Offer Recap Master")`);
+check("36 cas dans Offer Recap Master", master.length === 36, master.length + " cas");
+const totalCost = master.reduce((s, o) => s + (o["Cost Impact (USD)"] || 0), 0);
+check("Coût total ≈ 762 187", Math.abs(totalCost - 762186.5852) < 1, totalCost.toFixed(0));
+check("10 cas High priority", master.filter((o) => o["Offer Priority"] === "High").length === 10);
+check("6 flags underpayment", master.filter((o) => String(o["Pay Equity Flag"] || "").includes("underpay")).length === 6);
+check("22 cas below market", master.filter((o) => String(o["Market Flag"] || "").includes("Below")).length === 22);
+
+// 3. Tri
+console.log("\n== Tri ==");
+run(`state.sort = { employees: { key: "Current Salary USD", dir: 1 } };`);
+const sorted = run(`sortObjects(rows("02_Employee_Master"), "employees")`);
+const sal0 = sorted[0]["Current Salary USD"], salN = sorted[sorted.length - 1]["Current Salary USD"];
+check("tri ascendant salaire", sal0 <= salN, `${sal0} -> ${salN}`);
+run(`state.sort = { employees: { key: "Current Salary USD", dir: -1 } };`);
+const sortedDesc = run(`sortObjects(rows("02_Employee_Master"), "employees")`);
+check("tri descendant salaire", sortedDesc[0]["Current Salary USD"] >= sortedDesc[sortedDesc.length - 1]["Current Salary USD"]);
+run(`state.sort = {};`);
+
+// 4. Export CSV
+console.log("\n== Exports ==");
+const csv = run(`toCSV(rows("02_Employee_Master").slice(0,3), EMP_COLS)`);
+check("CSV employés (BOM + en-têtes + 3 lignes)", csv.startsWith("﻿") && csv.split("\n").length === 4, csv.split("\n").length + " lignes");
+check("CSV séparateur ;", csv.split("\n")[0].split(";").length === run(`EMP_COLS.length`));
+const ficheCsv = run(`(() => { const o = rows("Offer Recap Master")[0]; return kvPairsToCSV("Titre", decisionSections(o)); })()`);
+check("CSV fiche cas (sections)", ficheCsv.includes("Candidat & rôle") && ficheCsv.includes("Gouvernance"), ficheCsv.split("\n").length + " lignes");
+const spec = run(`currentFiltered("proposal")`);
+check("currentFiltered proposal", spec.objects.length === 36 && spec.cols.length > 5, spec.objects.length + " lignes");
+
+// 5. Édition inline
+console.log("\n== Édition inline ==");
+run(`setEdit("03_Salary_Proposal_Agent", "PROP001", "Approval Status", "Approved");`);
+const edited = run(`rows("03_Salary_Proposal_Agent").find(o => o["Case ID"] === "PROP001")["Approval Status"]`);
+check("édition appliquée", edited === "Approved", edited);
+check("édition persistée", (localStorageStub.getItem("mtnRewardEdits") || "").includes("Approved"));
+run(`setEdit("03_Salary_Proposal_Agent", "PROP001", "Approval Status", null);`);
+const reverted = run(`rows("03_Salary_Proposal_Agent").find(o => o["Case ID"] === "PROP001")["Approval Status"]`);
+check("édition annulée", reverted === "Draft", reverted);
+check("compteur éditions", run(`countEdits()`) === 0);
+
+// 6. Fiche personne 360°
+console.log("\n== Fiche personne ==");
+run(`state.empId = "FIC10049";`);
+const personHtml = run(`(TABS.find(x=>x.id==="person").view)()`);
+check("fiche FIC10049 avec offre PROP001", personHtml.includes("Mariama Adebayo") && personHtml.includes("PROP001"));
+const sections = run(`(() => { const emp = rows("02_Employee_Master").find(e=>e["Employee ID"]==="FIC10049");
+  const offers = rows("Offer Recap Master").filter(o=>o["Emp ID"]==="FIC10049");
+  return personSections(emp, offers, [], [], []); })()`);
+check("sections fiche personne", sections.length >= 2, sections.length + " sections");
+
+// 7. Copilot
+console.log("\n== Copilot ==");
+const a1 = run(`copilotAnswer("How much budget is required to move all employees to 90% compa-ratio?")`);
+check("copilot budget 90% compa", a1.includes("$") && a1.includes("90%"), a1.slice(0, 80));
+const a2 = run(`copilotAnswer("Who is below market in Cameroon?")`);
+check("copilot below market Cameroon", a2.includes("compa-ratio") && a2.includes("<table"));
+const a3 = run(`copilotAnswer("What is the salary range for Senior Manager Procurement Dubai?")`);
+check("copilot range SM Procurement Dubai", a3.includes("P25") || a3.includes("Dubai"));
+const a4 = run(`copilotAnswer("top retention risks")`);
+check("copilot retention", a4.includes("Top 5"));
+
+// 8. Narrative decision card
+console.log("\n== Decision card ==");
+const narr = run(`narrativeFor(rows("Offer Recap Master")[0])`);
+check("narrative générée", narr.includes("Recommandation IA") && narr.includes("PROP001"));
+
+// 9. Ingestion Excel
+console.log("\n== Ingestion Excel (upload simulé) ==");
+const buf = fs.readFileSync(path.join(__dirname, "..", "AI_Reward_Agent_Practice_Templates.xlsx"));
+const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+const n = run(`ingestWorkbook(${JSON.stringify(Array.from(new Uint8Array(ab)))}.reduce((b,v,i)=>(b[i]=v,b), new Uint8Array(${ab.byteLength})).buffer, "test-upload.xlsx")`);
+check("onglets ingérés", n >= 12, n + " onglets");
+const empAfter = run(`rows("02_Employee_Master").length`);
+check("Employee Master rechargé (108 employés)", empAfter === 108, empAfter + " lignes");
+
+// 10. Config
+console.log("\n== Configuration ==");
+run(`CONFIG.targetCompa = 0.95; saveConfig();`);
+check("config persistée", localStorageStub.getItem("mtnRewardConfig").includes("0.95"));
+const planHtml = run(`(TABS.find(x=>x.id==="planning").view)()`);
+check("planning reflète le seuil 95%", planHtml.includes("95%"));
+
+console.log("\n" + (failures ? `${failures} ÉCHEC(S)` : "TOUS LES TESTS PASSENT"));
+process.exit(failures ? 1 : 0);
