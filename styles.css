@@ -336,3 +336,19 @@ td[data-edit]:hover { outline: 1px dashed var(--mtn-yellow-deep); outline-offset
   .topbar-actions, .mainnav, .dropzone, .footer { display: none; }
   body { background: #fff; }
 }
+
+
+/* ---------- Verrou d'accès ---------- */
+.gate { display: none; }
+html.locked .gate { display: flex; align-items: center; justify-content: center; position: fixed; inset: 0; z-index: 9999; background: var(--mtn-gray-1); padding: 24px; }
+html.locked body > *:not(.gate) { display: none !important; }
+.gate-box { width: 100%; max-width: 360px; background: #fff; border: 1px solid var(--mtn-gray-2); border-top: 4px solid var(--mtn-yellow); border-radius: 10px; box-shadow: var(--shadow); padding: 32px 28px 26px; display: flex; flex-direction: column; gap: 10px; }
+.gate-logo { width: 84px; height: 46px; align-self: center; margin-bottom: 4px; }
+.gate-box h1 { font-size: 1.12rem; margin: 0; text-align: center; letter-spacing: -.01em; }
+.gate-sub { font-size: .82rem; color: var(--mtn-gray-4); text-align: center; margin: 0 0 10px; }
+.gate-label { font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--mtn-gray-4); }
+.gate-box input { width: 100%; padding: 9px 11px; font-size: .95rem; border: 1px solid var(--mtn-gray-3); border-radius: 6px; background: #fff; color: var(--mtn-ink); }
+.gate-box input:focus { outline: 2px solid var(--mtn-yellow-deep); outline-offset: 1px; border-color: var(--mtn-yellow-deep); }
+.gate-btn { margin-top: 6px; justify-content: center; text-align: center; }
+.gate-err { font-size: .8rem; color: var(--risk); font-weight: 600; margin: 2px 0 0; text-align: center; }
+.gate-note { font-size: .7rem; color: var(--mtn-gray-4); text-align: center; margin: 12px 0 0; border-top: 1px solid var(--mtn-gray-2); padding-top: 12px; }

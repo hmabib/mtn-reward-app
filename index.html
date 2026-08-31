@@ -5,9 +5,31 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>MTN Group — AI Reward Agent Suite</title>
 <link rel="stylesheet" href="styles.css">
+<script>
+/* Verrou d'accès — appliqué avant le rendu pour éviter tout flash de contenu */
+try { if (sessionStorage.getItem("mtnGate") !== "ok") document.documentElement.classList.add("locked"); }
+catch (e) { document.documentElement.classList.add("locked"); }
+</script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 60'%3E%3Cellipse cx='50' cy='30' rx='46' ry='26' fill='none' stroke='%23000' stroke-width='7'/%3E%3C/svg%3E">
 </head>
 <body>
+
+<div id="gate" class="gate">
+  <form class="gate-box" id="gateForm" autocomplete="off">
+    <svg class="gate-logo" viewBox="0 0 120 64" aria-label="MTN">
+      <ellipse cx="60" cy="32" rx="54" ry="27" fill="none" stroke="#000" stroke-width="7"/>
+      <text x="60" y="42" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="900" font-size="26" fill="#000">MTN</text>
+    </svg>
+    <h1>AI Reward Agent Suite</h1>
+    <p class="gate-sub">Accès réservé. Saisissez la clé d'accès pour continuer.</p>
+    <label for="gateInput" class="gate-label">Clé d'accès</label>
+    <input type="password" id="gateInput" autocomplete="current-password" spellcheck="false">
+    <button type="submit" class="btn btn-dark gate-btn">Entrer</button>
+    <p class="gate-err" id="gateErr" hidden>Clé incorrecte. Réessayez.</p>
+    <p class="gate-note">Données synthétiques — aucune donnée réelle d'employé MTN.</p>
+  </form>
+</div>
+
 
 <header class="topbar">
   <div class="brand">
@@ -43,5 +65,28 @@
 <script src="assets/xlsx.full.min.js"></script>
 <script src="data.js"></script>
 <script src="app.js"></script>
+<script>
+/* Déverrouillage — la clé garde l'accès ouvert pour l'onglet courant (sessionStorage). */
+(function () {
+  var ACCESS_KEY = "mtn123";
+  var form = document.getElementById("gateForm");
+  var input = document.getElementById("gateInput");
+  var err = document.getElementById("gateErr");
+  if (!form || !input) return;
+  if (document.documentElement.classList.contains("locked")) input.focus();
+  form.addEventListener("submit", function (e) {
+    e.preventDefault();
+    if (input.value.trim() === ACCESS_KEY) {
+      try { sessionStorage.setItem("mtnGate", "ok"); } catch (_) {}
+      document.documentElement.classList.remove("locked");
+      err.hidden = true;
+      input.value = "";
+    } else {
+      err.hidden = false;
+      input.select();
+    }
+  });
+})();
+</script>
 </body>
 </html>
