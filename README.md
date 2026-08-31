@@ -2,6 +2,9 @@
 
 Application web interactive pour le pilotage des 6 agents IA Reward de MTN Group, construite à partir des classeurs Excel de templates (données synthétiques).
 
+- **Production (Vercel)** : https://mtn-reward-app.vercel.app
+- **Dépôt GitHub** : https://github.com/hmabib/mtn-reward-app
+
 ## Démarrage rapide
 
 ```bash
