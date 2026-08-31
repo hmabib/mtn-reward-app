@@ -191,7 +191,8 @@ function dataTable(objects, columns, opts = {}) {
       const html = c.render ? c.render(v, o) : esc(clean(v));
       const editable = opts.editable && c.editable !== false && opts.rowKey
         ? `data-edit="${esc(c.key)}" data-sheet="${esc(opts.sheetName)}" data-rowkey="${esc(o[opts.rowKey])}" title="Double-clic pour modifier"` : "";
-      return `<td class="${c.num ? "num" : ""}" ${editable}>${html}</td>`;
+      const linkable = c.link ? `data-link="${c.link}" data-val="${esc(v)}" title="Ouvrir la fiche"` : "";
+      return `<td class="${c.num ? "num" : ""}" ${editable} ${linkable}>${html}</td>`;
     }).join("");
     const sel = opts.selectedKey && o[opts.selectedKey] === opts.selectedValue ? "selected" : "";
     return `<tr class="${sel}">${tds}</tr>`;
@@ -701,8 +702,8 @@ function viewDecision() {
 
 /* ---------- 3. Salary Proposal Agent ---------- */
 const PROPOSAL_COLS = [
-  { key: "Case ID", label: "Cas" },
-  { key: "Employee ID", label: "Employé" },
+  { key: "Case ID", label: "Cas", link: "decision" },
+  { key: "Employee ID", label: "Employé", link: "person" },
   { key: "Country", label: "Pays" },
   { key: "Current Level", label: "Niveau" },
   { key: "Proposed Level", label: "Niveau proposé" },
@@ -770,7 +771,7 @@ function viewBenchmark() {
 /* ---------- 5. Increase Planning ---------- */
 const PLAN_COLS = [
   { key: "Cycle ID", label: "Cycle" },
-  { key: "Employee ID", label: "Employé" },
+  { key: "Employee ID", label: "Employé", link: "person" },
   { key: "Country", label: "Pays" },
   { key: "Level", label: "Niveau" },
   { key: "Performance Rating", label: "Perf.", render: (v) => badgeFor(v) },
@@ -815,7 +816,7 @@ function viewPlanning() {
 /* ---------- 6. Pay Equity ---------- */
 const EQUITY_COLS = [
   { key: "Equity Review ID", label: "ID" },
-  { key: "Employee ID", label: "Employé" },
+  { key: "Employee ID", label: "Employé", link: "person" },
   { key: "Country", label: "Pays" },
   { key: "Job Family", label: "Famille" },
   { key: "Level", label: "Niveau" },
@@ -852,7 +853,7 @@ const catOf = (score) => score == null ? "n/a" : score >= CONFIG.retentionHigh ?
 
 const RETENTION_COLS = [
   { key: "Risk ID", label: "ID" },
-  { key: "Employee ID", label: "Employé" },
+  { key: "Employee ID", label: "Employé", link: "person" },
   { key: "Country", label: "Pays" },
   { key: "Level", label: "Niveau" },
   { key: "Job Family", label: "Famille" },
@@ -894,62 +895,190 @@ function viewRetention() {
 }
 
 /* ---------- 8. Reward Copilot ---------- */
-function copilotAnswer(q) {
-  const query = q.toLowerCase();
+
+/* ===== Moteur NLP léger ===== */
+/* Entités connues collectées depuis les données */
+const ENT = { countries: [], families: [], levels: ["General Manager", "Senior Manager", "Executive", "Manager", "Specialist"], names: [], ids: [] };
+
+function buildEntities() {
+  const emp = rows("02_Employee_Master");
+  const bench = rows("04_Salary_Benchmarking_Agent");
+  const cc = rows("01_Country_Config");
+  const set = (a) => [...new Set(a.filter(Boolean))];
+  ENT.countries = set([...emp.map((e) => e.Country), ...cc.map((c) => c.Country)]);
+  ENT.families = set([...emp.map((e) => e["Job Family"]), ...bench.map((b) => b["Job Family"])]);
+  ENT.names = set(emp.map((e) => e["Employee Name"]));
+  ENT.ids = set([...emp.map((e) => e["Employee ID"]), ...rows("Offer Recap Master").map((o) => o["Case ID"])]);
+  // alias pays (fréquents)
+  ENT.countryAliases = {};
+  ENT.countries.forEach((c) => { ENT.countryAliases[c.toLowerCase()] = c; });
+  Object.assign(ENT.countryAliases, { "cote d'ivoire": "Cote dIvoire", "ivory coast": "Cote dIvoire", "south africa": "South Africa", "south-africa": "South Africa" });
+}
+
+function extractEntities(query) {
+  if (!ENT.countries.length) buildEntities();
+  const out = { country: null, family: null, level: null, name: null, id: null, pct: null, intent: null };
+  const q = query.toLowerCase();
+
+  // pourcentage X% ou X pourcent / compa X%
+  let m = q.match(/(\d{2,3})\s*(?:%|percent|pour ?cent)/);
+  if (m) out.pct = parseInt(m[1], 10) / 100;
+
+  // ID / cas / nom
+  for (const id of ENT.ids) if (q.includes(id.toLowerCase())) { out.id = id; break; }
+  if (!out.id) {
+    for (const n of ENT.names) {
+      const nl = n.toLowerCase();
+      if (nl.length > 3 && q.includes(nl)) { out.name = n; break; }
+    }
+  }
+  // pays (alias exact en priorité)
+  for (const [alias, canon] of Object.entries(ENT.countryAliases)) {
+    if (q.includes(alias)) { out.country = canon; break; }
+  }
+  // famille
+  for (const f of ENT.families) if (f && q.includes(f.toLowerCase())) { out.family = f; break; }
+  // niveau
+  for (const L of ENT.levels) if (new RegExp("\\b" + L.toLowerCase() + "\\b").test(q)) { out.level = L; break; }
+
+  /* Intention */
+  const I = (pats) => pats.some((p) => p.test(q));
+  if (out.id || out.name) out.intent = "person";
+  else if (I([/\bcost|budget|combien|how much|co[uû]t|couter|coûte|requir/])) {
+    if (I([/compa|midpoint|ratio|below|sous/])) out.intent = "budget_compa";
+    else out.intent = "cost_generic";
+  }
+  else if (I([/hire|hiring|recruit|range|fourchette|salaire pour|salary for|promotion (salary|range)|recommend.*salary/])
+        && !I([/retention|flight|départ/])) out.intent = "hiring_range";
+  else if (I([/retention|flight|départ|attrition|risque|risk|critical employ|employ[éé]s critiques/])) out.intent = "retention";
+  else if (I([/equity|équité|peer median|médiane|underpaid|sous.?pai|10% below/])) out.intent = "equity";
+  else if (I([/below market|sous le march|under market|compa/]) && out.pct == null && out.intent == null) out.intent = "below_market";
+  else if (I([/promotion|promo\b|recommend.*prom/]) && !/[0-9]/.test(q)) out.intent = "promotion";
+  else if (I([/merit|budget pool|increase (planning|cycle)/])) out.intent = "planning";
+  else out.intent = "overview";
+  return out;
+}
+
+function entityChips(ent) {
+  const chips = [];
+  if (ent.intent) chips.push(`<span class="badge mtn">Intention : ${esc(ent.intent)}</span>`);
+  if (ent.country) chips.push(`<span class="badge neutral">Pays : ${esc(ent.country)}</span>`);
+  if (ent.family) chips.push(`<span class="badge neutral">Famille : ${esc(ent.family)}</span>`);
+  if (ent.level) chips.push(`<span class="badge neutral">Niveau : ${esc(ent.level)}</span>`);
+  if (ent.pct != null) chips.push(`<span class="badge info">Seuil : ${fmtPct(ent.pct, 0)}</span>`);
+  if (ent.name) chips.push(`<span class="badge warn">Employé : ${esc(ent.name)}</span>`);
+  if (ent.id) chips.push(`<span class="badge warn">ID : ${esc(ent.id)}</span>`);
+  return chips.length ? `<div class="nlp-chips">${chips.join("")}</div>` : "";
+}
+
+/* Réponse NLP locale (déterministe, fondée sur les entités) */
+function copilotNLP(q) {
+  const ent = extractEntities(q);
+  const chips = entityChips(ent);
   const employees = rows("02_Employee_Master");
   const bench = rows("04_Salary_Benchmarking_Agent");
   const retention = rows("07_Retention_Risk_Agent");
+  const equity = rows("06_Pay_Equity_Agent");
+  const master = rows("Offer Recap Master");
 
-  let m = query.match(/(\d{2,3})\s*%.*compa|compa.*?(\d{2,3})\s*%/);
-  if (m && /budget|co[uû]t|cost|move|atteindre/.test(query)) {
-    const target = parseInt(m[1] || m[2], 10) / 100;
-    let cost = 0, count = 0;
-    employees.forEach((e) => {
-      const sal = num(e["Current Salary USD"]), mid = num(e["Range Mid USD"]);
-      if (sal != null && mid != null && sal < target * mid) { cost += target * mid - sal; count++; }
-    });
-    return `Pour amener tous les employés à <strong>${(target * 100).toFixed(0)}% de compa-ratio</strong> : <strong>${fmtUSD(cost)}</strong> nécessaires pour <strong>${count} employés</strong> sous la cible (données Employee Master, ${employees.length} employés). Règle de gouvernance : validation Finance requise.`;
+  let body = "";
+
+  switch (ent.intent) {
+    case "person": {
+      const emp = employees.find((e) => e["Employee ID"] === ent.id || e["Employee Name"] === ent.name);
+      const caseRow = master.find((o) => o["Case ID"] === ent.id);
+      if (caseRow) body = narrativeFor(caseRow) + `<div class="agent-meta">Fiche complète dans « Decision Card ».</div>`;
+      else if (emp) {
+        const off = master.filter((o) => o["Emp ID"] === emp["Employee ID"]);
+        const eq = equity.filter((e) => e["Employee ID"] === emp["Employee ID"]);
+        const rt = retention.filter((r) => r["Employee ID"] === emp["Employee ID"]);
+        body = `<strong>${esc(emp["Employee Name"])}</strong> (${esc(emp["Employee ID"])}) — ${esc(emp["Role Title"])}, ${esc(emp.Country)}.<br>
+          Niveau ${esc(emp["Grade/Level"])} · ${esc(emp["Job Family"])} · embauche ${fmtDate(emp["Hire Date"])}.<br>
+          Salaire ${fmtUSD(emp["Current Salary USD"])} · compa-ratio ${fmtRatio(num(emp["Compa Ratio"]))} (${badgeFor(emp["Position in Range"])}).<br>
+          ${off.length ? `Offres : ${off.map((o) => o["Case ID"]).join(", ")}.` : "Aucune offre active."}
+          ${eq.length ? `<br>Pay equity : ${badgeFor(eq[0]["Pay Equity Flag"])} (écart ${fmtPct(num(eq[0]["Gender Peer Gap"]))}).` : ""}
+          ${rt.length ? `<br>Rétention : ${badgeFor(rt[0]["Risk Category"])} (score ${fmtNum(rt[0]["Retention Risk Score"])}).` : ""}`;
+      } else body = `<span class="badge warn">Employé/cas introuvable</span> Vérifiez l'ID ou ouvrez la Fiche Personne.`;
+      break;
+    }
+
+    case "budget_compa": {
+      const target = ent.pct ?? 0.90;
+      const pool = ent.country ? employees.filter((e) => e.Country === ent.country) : employees;
+      let cost = 0, count = 0; const byC = {};
+      pool.forEach((e) => {
+        const sal = num(e["Current Salary USD"]), mid = num(e["Range Mid USD"]);
+        if (sal != null && mid != null && sal < target * mid) { const d = target * mid - sal; cost += d; count++; byC[e.Country] = (byC[e.Country] || 0) + d; }
+      });
+      const rowsHtml = Object.entries(byC).sort((a, b) => b[1] - a[1]).map(([c, v]) => `<tr><td>${esc(c)}</td><td class="num">${fmtUSD(v)}</td></tr>`).join("");
+      body = `Pour amener <strong>${ent.country ? "les employés de " + esc(ent.country) : "tous les employés"}</strong> à <strong>${fmtPct(target, 0)} de compa-ratio</strong> : <strong>${fmtUSD(cost)}</strong> pour <strong>${count} employés</strong> sous la cible.
+        ${ent.country ? "" : `<div class="table-wrap" style="margin-top:8px"><table class="data"><thead><tr><th>Pays</th><th class="num">Coût</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`}
+        <span class="badge warn">Gouvernance : validation Finance requise.</span>`;
+      break;
+    }
+
+    case "hiring_range":
+    case "promotion": {
+      let hits = bench.filter((b) => (!ent.country || b.Country === ent.country) && (!ent.family || b["Job Family"] === ent.family) && (!ent.level || b["Role/Level"] === ent.level));
+      if (!hits.length) hits = bench.filter((b) => !ent.country || b.Country === ent.country).slice(0, 4);
+      else hits = hits.slice(0, 6);
+      const rowsHtml = hits.map((b) => `<tr><td>${esc(b.Country)}</td><td>${esc(b["Job Family"])}</td><td>${esc(b["Role/Level"])}</td><td class="num">${fmtUSD(b["AI Recommended Range Min U"])}</td><td class="num">${fmtUSD(b["AI Recommended Range Mid U"])}</td><td class="num">${fmtUSD(b["AI Recommended Range Max U"])}</td><td>${badgeFor(b["Recommended Action"])}</td></tr>`).join("");
+      body = `Fourchette marché recommandée${ent.country ? " — <strong>" + esc(ent.country) + "</strong>" : ""}${ent.family ? " · " + esc(ent.family) : ""}${ent.level ? " · " + esc(ent.level) : ""} :
+        <div class="table-wrap" style="margin-top:8px"><table class="data"><thead><tr><th>Pays</th><th>Famille</th><th>Niveau</th><th class="num">Min IA</th><th class="num">Mid IA</th><th class="num">Max IA</th><th>Action</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>
+        <span class="badge warn">Gouvernance : rester dans la fourchette approuvée sauf exception validée.</span>`;
+      break;
+    }
+
+    case "retention": {
+      const pool = ent.country ? retention.filter((r) => r.Country === ent.country) : retention;
+      const top = pool.slice().sort((a, b) => (num(b["Retention Risk Score"]) || 0) - (num(a["Retention Risk Score"]) || 0)).slice(0, 6);
+      const rowsHtml = top.map((r) => `<tr><td>${esc(r["Employee ID"])}</td><td>${esc(r.Country)}</td><td>${esc(r.Level)}</td><td class="num">${fmtNum(r["Retention Risk Score"])}</td><td>${badgeFor(r["Risk Category"])}</td><td>${esc(clean(r["Pay Action"]))}</td></tr>`).join("");
+      body = `Top des risques de rétention${ent.country ? " — " + esc(ent.country) : ""} :
+        <div class="table-wrap" style="margin-top:8px"><table class="data"><thead><tr><th>Employé</th><th>Pays</th><th>Niveau</th><th class="num">Score</th><th>Catégorie</th><th>Action</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>
+        <span class="badge warn">Gouvernance : paiements de rétention = business case + approbations.</span>`;
+      break;
+    }
+
+    case "equity": {
+      const pool = ent.country ? equity.filter((e) => e.Country === ent.country) : equity;
+      const thr = ent.pct ?? 0.10;
+      const flagged = pool.filter((e) => Math.abs(num(e["Gender Peer Gap"]) || 0) > thr).slice(0, 8);
+      const rowsHtml = flagged.map((e) => `<tr><td>${esc(e["Employee ID"])}</td><td>${esc(e.Country)}</td><td>${esc(e["Job Family"])}</td><td>${esc(e.Gender)}</td><td class="num"><span class="badge risk">${(num(e["Gender Peer Gap"]) > 0 ? "+" : "") + fmtPct(num(e["Gender Peer Gap"]))}</span></td><td>${badgeFor(e["Pay Equity Flag"])}</td><td class="num">${fmtUSD(e["Suggested Adjustment USD"])}</td></tr>`).join("");
+      body = `Employés à plus de <strong>${fmtPct(thr, 0)}</strong> d'écart vs médiane des pairs${ent.country ? " — " + esc(ent.country) : ""} (${flagged.length} flag) :
+        <div class="table-wrap" style="margin-top:8px"><table class="data"><thead><tr><th>Employé</th><th>Pays</th><th>Famille</th><th>Genre</th><th class="num">Écart</th><th>Flag</th><th class="num">Ajust. USD</th></tr></thead><tbody>${rowsHtml || "<tr><td colspan='7'>Aucun au-dessus du seuil</td></tr>"}</tbody></table></div>
+        <span class="badge warn">Gouvernance : les constats pay equity requièrent validation avant action.</span>`;
+      break;
+    }
+
+    case "below_market": {
+      const pool = ent.country ? employees.filter((e) => e.Country === ent.country) : employees;
+      const below = pool.filter((e) => (num(e["Compa Ratio"]) || 1) < (ent.pct ?? CONFIG.targetCompa)).sort((a, b) => num(a["Compa Ratio"]) - num(b["Compa Ratio"])).slice(0, 8);
+      const rowsHtml = below.map((e) => `<tr><td>${esc(e["Employee ID"])}</td><td>${esc(e["Employee Name"])}</td><td>${esc(e["Role Title"])}</td><td class="num">${fmtRatio(num(e["Compa Ratio"]))}</td><td class="num">${fmtUSD(e["Current Salary USD"])}</td></tr>`).join("");
+      body = `Employés sous ${fmtPct(ent.pct ?? CONFIG.targetCompa, 0)} de compa-ratio${ent.country ? " — " + esc(ent.country) : ""} (${below.length} affichés, max 8) :
+        <div class="table-wrap" style="margin-top:8px"><table class="data"><thead><tr><th>ID</th><th>Nom</th><th>Rôle</th><th class="num">Compa</th><th class="num">Salaire</th></tr></thead><tbody>${rowsHtml || "<tr><td colspan='5'>Aucun</td></tr>"}</tbody></table></div>`;
+      break;
+    }
+
+    case "planning": {
+      body = `Cycle MERIT2026 : IA propose l'allocation par performance, compa-ratio et équité. Consultez « Increase Planning » pour le tableau complet (filtres + export CSV). Seuil compa configuré : ${fmtPct(CONFIG.targetCompa, 0)}.`;
+      break;
+    }
+
+    default: {
+      const gov = master.reduce((acc, o) => { const k = o["Governance Decision"] || "n/a"; acc[k] = (acc[k] || 0) + 1; return acc; }, {});
+      const govs = Object.entries(gov).map(([k, v]) => `${badgeFor(k)} ${v}`).join(" · ");
+      body = `Portefeuille : <strong>${master.length} cas</strong>, coût ${fmtUSD(master.reduce((s, o) => s + (num(o["Cost Impact (USD)"]) || 0), 0))}, augmentation moyenne ${fmtPct(master.reduce((s, o) => s + (num(o["Increase %"]) || 0), 0) / (master.length || 1))}.<br>Gouvernance : ${govs}.<br>
+        Je comprends : budget compa, fourchettes/promotion, rétention, pay equity, below-market, profil employé/cas. Précisez pays, famille, niveau, ID ou % pour affiner.`;
+    }
   }
 
-  if (/below market|sous le march|under market/.test(query)) {
-    const countries = uniq(employees.map((e) => e.Country));
-    const country = countries.find((c) => query.includes(c.toLowerCase()));
-    const pool = country ? employees.filter((e) => e.Country === country) : employees;
-    const below = pool.filter((e) => (num(e["Compa Ratio"]) || 1) < CONFIG.targetCompa)
-      .sort((a, b) => num(a["Compa Ratio"]) - num(b["Compa Ratio"])).slice(0, 8);
-    const rows = below.map((e) => `<tr><td>${esc(e["Employee ID"])}</td><td>${esc(e["Employee Name"])}</td><td>${esc(e["Role Title"])}</td><td class="num">${fmtRatio(num(e["Compa Ratio"]))}</td><td class="num">${fmtUSD(e["Current Salary USD"])}</td></tr>`).join("");
-    return `<strong>${below.length ? below.length + "+" : 0} employés sous ${fmtPct(CONFIG.targetCompa, 0)} de compa-ratio${country ? " — " + esc(country) : ""}</strong> (seuil configurable) :
-      <div class="table-wrap" style="margin-top:8px"><table class="data"><thead><tr><th>ID</th><th>Nom</th><th>Rôle</th><th class="num">Compa</th><th class="num">Salaire</th></tr></thead><tbody>${rows || "<tr><td colspan='5'>Aucun</td></tr>"}</tbody></table></div>`;
-  }
+  return chips + body;
+}
 
-  if (/range|fourchette|benchmark/.test(query)) {
-    const levels = ["General Manager", "Senior Manager", "Executive", "Manager", "Specialist"];
-    const level = levels.find((l) => query.includes(l.toLowerCase()));
-    const countries = uniq(bench.map((b) => b.Country));
-    const country = countries.find((c) => query.includes(c.toLowerCase()));
-    const families = uniq(bench.map((b) => b["Job Family"]));
-    const family = families.find((f) => query.includes(f.toLowerCase()));
-    let hits = bench.filter((b) => (!level || b["Role/Level"] === level) && (!country || b.Country === country) && (!family || b["Job Family"] === family)).slice(0, 6);
-    if (!hits.length) hits = bench.slice(0, 3);
-    const rows = hits.map((b) => `<tr><td>${esc(b.Country)}</td><td>${esc(b["Job Family"])}</td><td>${esc(b["Role/Level"])}</td><td class="num">${fmtUSD(b["Market P25 USD"])}</td><td class="num">${fmtUSD(b["Market P50 USD"])}</td><td class="num">${fmtUSD(b["Market P75 USD"])}</td><td>${badgeFor(b["Recommended Action"])}</td></tr>`).join("");
-    return `Fourchettes marché ${level ? `pour <strong>${esc(level)}</strong>` : ""}${family ? ` · ${esc(family)}` : ""}${country ? ` · ${esc(country)}` : ""} :
-      <div class="table-wrap" style="margin-top:8px"><table class="data"><thead><tr><th>Pays</th><th>Famille</th><th>Niveau</th><th class="num">P25</th><th class="num">P50</th><th class="num">P75</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table></div>`;
-  }
+/* ==== Fin moteur NLP ==== */
 
-  if (/retention|risque|flight|départ/.test(query)) {
-    const top = retention.slice().sort((a, b) => (num(b["Retention Risk Score"]) || 0) - (num(a["Retention Risk Score"]) || 0)).slice(0, 5);
-    const rows = top.map((r) => `<tr><td>${esc(r["Employee ID"])}</td><td>${esc(r.Country)}</td><td>${esc(r.Level)}</td><td class="num">${fmtNum(r["Retention Risk Score"])}</td><td>${badgeFor(r["Risk Category"])}</td><td>${esc(clean(r["Pay Action"]))}</td></tr>`).join("");
-    return `Top 5 des risques de rétention :
-      <div class="table-wrap" style="margin-top:8px"><table class="data"><thead><tr><th>Employé</th><th>Pays</th><th>Niveau</th><th class="num">Score</th><th>Catégorie</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table></div>`;
-  }
-
-  return `Je peux répondre à partir des données Excel chargées. Exemples :
-    <ul>
-      <li>« Quel budget pour amener tous les employés à 90% de compa-ratio ? »</li>
-      <li>« Who is below market in Cameroon ? »</li>
-      <li>« Salary range for Senior Manager Procurement Dubai »</li>
-      <li>« Top risques de rétention »</li>
-    </ul>`;
+function copilotAnswer(q) {
+  return copilotNLP(q);
 }
 
 function viewCopilot() {
@@ -1002,7 +1131,7 @@ function viewCopilot() {
 
 /* ---------- 9. Employee Master ---------- */
 const EMP_COLS = [
-  { key: "Employee ID", label: "ID" },
+  { key: "Employee ID", label: "ID", link: "person" },
   { key: "Employee Name", label: "Nom" },
   { key: "Country", label: "Pays" },
   { key: "Job Family", label: "Famille" },
@@ -1326,6 +1455,15 @@ function attachHandlers(tabId) {
     btn.addEventListener("click", () => {
       const spec = currentFiltered(btn.dataset.export);
       if (spec) exportTable(btn.dataset.export, spec.objects, spec.cols, spec.name);
+    });
+  });
+
+  // Entités cliquables (ID employé -> Fiche Personne, cas -> Decision Card)
+  view.querySelectorAll("td[data-link]").forEach((td) => {
+    td.addEventListener("click", () => {
+      if (td.dataset.link === "person") { state.empId = td.dataset.val; state.tab = "person"; }
+      else if (td.dataset.link === "decision") { state.caseId = td.dataset.val; state.tab = "decision"; }
+      render();
     });
   });
 

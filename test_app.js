@@ -114,7 +114,7 @@ check("copilot below market Cameroon", a2.includes("compa-ratio") && a2.includes
 const a3 = run(`copilotAnswer("What is the salary range for Senior Manager Procurement Dubai?")`);
 check("copilot range SM Procurement Dubai", a3.includes("P25") || a3.includes("Dubai"));
 const a4 = run(`copilotAnswer("top retention risks")`);
-check("copilot retention", a4.includes("Top 5"));
+check("copilot retention", a4.includes("Top") && a4.includes("rétention"));
 
 // 8. Narrative decision card
 console.log("\n== Decision card ==");
@@ -148,6 +148,19 @@ check("cartes Q&A cliquables", copHtml.includes("qa-card clickable") && (copHtml
 run(`state.agent.useAI = true;`);
 check("contexte agent construit", run(`buildAgentContext()`).includes("offer_recap") && run(`JSON.parse(buildAgentContext()).config.targetCompa`) === 0.95);
 run(`CONFIG.targetCompa = 0.90; saveConfig();`);
+
+// 11b. NLP — extraction d'entités et intentions
+console.log("\n== NLP ==");
+const ent1 = run(`extractEntities("budget pour amener à 90% compa au Cameroon")`);
+check("intent budget_compa + pays + %", ent1.intent === "budget_compa" && ent1.country === "Cameroon" && Math.abs(ent1.pct - 0.9) < 1e-9, JSON.stringify(ent1));
+const ent2 = run(`extractEntities("montre-moi le cas PROP001")`);
+check("intent person + ID", ent2.intent === "person" && ent2.id === "PROP001", JSON.stringify(ent2));
+const ent3 = run(`extractEntities("recommended hiring range for Technology Manager in Ghana")`);
+check("intent hiring_range + famille/niveau/pays", ent3.intent === "hiring_range" && ent3.family === "Technology" && ent3.level === "Manager" && ent3.country === "Ghana", JSON.stringify(ent3));
+const ent4 = run(`extractEntities("employés plus de 10% sous la médiane à Rwanda")`);
+check("intent equity + %", ent4.intent === "equity" && Math.abs(ent4.pct - 0.10) < 1e-9, JSON.stringify(ent4));
+const nlpOut = run(`copilotNLP("employés plus de 10% sous la médiane à Rwanda")`);
+check("réponse NLP equity avec chips", nlpOut.includes("nlp-chips") && nlpOut.includes("Intention : equity"), nlpOut.slice(0, 90));
 
 // 12. Reporting — sous-onglets
 console.log("\n== Reporting analytique ==");

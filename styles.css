@@ -316,6 +316,9 @@ table.data td.num, table.data th.num { text-align: right; font-variant-numeric: 
 }
 .report-item .section-sub { color: var(--mtn-gray-4); font-size: .72rem; }
 .agent-settings { margin: 12px 0; }
+.nlp-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+td[data-link] { cursor: pointer; color: var(--mtn-black); font-weight: 700; }
+td[data-link]:hover { text-decoration: underline; background: var(--mtn-yellow-soft); }
 
 /* ---------- Tri & édition ---------- */
 table.data th.sortable { cursor: pointer; user-select: none; }

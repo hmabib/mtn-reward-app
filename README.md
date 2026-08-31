@@ -30,6 +30,8 @@ Le conteneur sert la partie statique ; le Copilot bascule alors automatiquement 
 
 - **Reporting exécutif amélioré** : 6 KPIs + sous-onglets *Vue d'ensemble* (mix par raison, priorité & gouvernance), *Analyses* (graphiques canvas : coût par pays, augmentation par raison, donut gouvernance, scatter risque×augmentation, exposition « sous le marché » par famille), *Export* (6 rapports CSV prêts / aperçus).
 - **Agent conversationnel OpenAI** : `/api/chat` (function serverless Vercel) appelle OpenAI avec le contexte de données compact ; clé `OPENAI_API_KEY` lue côté serveur (env Vercel), jamais exposée au navigateur. Bascule automatique sur le moteur local si l'API est indisponible. **Paramétrage dans le Copilot** : modèle (gpt-4o-mini, gpt-4o, gpt-4.1…), température, tokens max, instructions système additionnelles, activation OpenAI on/off — persisté localement.
+- **Moteur NLP local** : extraction d'entités (pays, job family, niveau, employé/cas, seuil %) et détection d'intention (`budget_compa`, `hiring_range`, `retention`, `equity`, `below_market`, `person`, `planning`) ; les entités reconnues sont affichées en *chips* au-dessus de la réponse. Fonctionne sans OpenAI, réponses déterministes fondées sur les données chargées.
+- **Entités cliquables** : dans les tableaux, un ID employé ouvre la Fiche Personne et un ID de cas ouvre l'Offer Decision Card.
 - **Offer Decision Card** : fiche décisionnelle par cas + recommandation IA générée, export CSV et impression PDF.
 - **Fiche Personne (360°)** : profil employé + offres + pay equity + rétention + merit, export CSV / PDF.
 - **6 agents** : Salary Proposal, Benchmarking, Increase Planning, Pay Equity, Retention Risk, Reward Copilot.
