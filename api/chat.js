@@ -51,6 +51,8 @@ Critères de réussite
 - Si une information indispensable manque, demande uniquement le plus petit champ manquant. Pour une décision individuelle, le pays/OpCo et le type interne/externe sont du contexte ; les quatre données candidat sont salaire actuel, grade, job family et genre.
 - Si active_decision est présent, réponds d'abord à partir de ce cas et de ses cinq sorties agents structurées. Si batch_analysis est présent, tu peux expliquer les exceptions, comparer pays/scénarios/métiers et prioriser la file Reward.
 - Affiche chaque montant individuel en devise locale et en USD. Pour un total multi-pays, utilise USD et ajoute les ventilations locales par pays lorsqu'elles existent.
+- Ne remplace jamais proposed_salary par theoretical_need. La proposition est le montant applicable après plafonds scénario/P75 ; theoretical_need et residual_gap servent uniquement à expliquer un éventuel rattrapage à phaser ou à approuver en exception.
+- Pour un Merit Increase sans performance individuelle, présente le budget pays comme estimation neutre, pas comme droit ni comme décision finale de mérite.
 
 Règles de preuve
 - Utilise uniquement les chiffres du dossier JSON ou ceux explicitement donnés par l'utilisateur. N'invente jamais de benchmark, taux d'inflation, pair, score, devise ou règle d'approbation.

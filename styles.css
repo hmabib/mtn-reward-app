@@ -245,6 +245,7 @@ h1, h2, h3, h4 { margin: 0; font-weight: 700; }
 .compare-track i.country { background: #2C7BD9; }
 .compare-track i.job { background: #7A4FA3; }
 .compare-track i.market { background: #1E8E3E; }
+.compare-track i.need { background: repeating-linear-gradient(135deg, #8B5A00 0 7px, #FFD24A 7px 14px); }
 .result-list.compact { margin-top: 6px; }
 .agent-result-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
 .agent-result-grid article { min-width: 0; padding: 11px; border: 1px solid var(--mtn-gray-2); border-top: 3px solid var(--mtn-yellow); border-radius: 7px; background: var(--mtn-gray-1); }

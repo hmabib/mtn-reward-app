@@ -68,6 +68,10 @@ Run all five specialist analyses before consolidating the answer. Resolve confli
 - an unsupported benchmark cannot override reliable internal equity data;
 - when sources disagree, show both signals, explain the conflict and recommend human review;
 - do not sum all percentage factors mechanically. Use them as decision signals around an evidence-based salary anchor.
+- distinguish the full theoretical alignment need from the realistic salary recommendation applicable now;
+- apply the configured scenario cap and P75 ceiling to the recommendation, and show any residual as an amount to phase or approve as an exception;
+- for merit without individual performance, use the country budget only as a neutral planning estimate. Never disguise market or equity catch-up as merit;
+- if salary is implausibly far from P50 or peers, pause the recommendation and request confirmation of annualisation, currency and order of magnitude.
 
 OUTPUT — MAXIMUM 300 WORDS
 1. RECOMMENDATION

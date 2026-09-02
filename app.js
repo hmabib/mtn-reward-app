@@ -37,6 +37,13 @@ const DEFAULT_CONFIG = {
   minCohort: 5,
   driftWarn: 0.10,
   driftHigh: 0.25,
+  scenarioCaps: {
+    "Promotion": 0.20,
+    "External Recruitment": 0.30,
+    "Counter-offer": 0.25,
+    "Market Adjustment": 0.15,
+    "Equity Correction": 0.15,
+  },
   countries: {},
 };
 
@@ -45,7 +52,11 @@ function loadConfig() {
     const raw = localStorage.getItem(CONFIG_KEY);
     if (!raw) return structuredClone(DEFAULT_CONFIG);
     const saved = JSON.parse(raw);
-    return { ...structuredClone(DEFAULT_CONFIG), ...saved, countries: { ...(saved.countries || {}) } };
+    return {
+      ...structuredClone(DEFAULT_CONFIG), ...saved,
+      scenarioCaps: { ...DEFAULT_CONFIG.scenarioCaps, ...(saved.scenarioCaps || {}) },
+      countries: { ...(saved.countries || {}) },
+    };
   } catch { return structuredClone(DEFAULT_CONFIG); }
 }
 let CONFIG = loadConfig();
@@ -64,6 +75,10 @@ const scenarioLabel = (id) => {
   const s = REWARD_SCENARIOS.find((x) => x.id === id);
   return s ? (state.locale === "en" ? s.en : s.fr) : id;
 };
+function scenarioIncreaseCap(scenario, country) {
+  if (scenario === "Merit Increase") return clamp(country.budget, 0, 0.25);
+  return clamp(num(CONFIG.scenarioCaps[scenario]) ?? 0.20, 0, 1);
+}
 const EN_LABELS = {
   "Pays": "Country", "Cas": "Case", "Employé": "Employee", "Nom": "Name", "Famille": "Job family", "Rôle": "Role", "Niveau": "Level", "Niveau proposé": "Proposed level",
   "Raison": "Reason", "Salaire actuel": "Current salary", "Salaire proposé": "Proposed salary", "Augm. %": "Increase %", "Coût": "Cost", "Équité": "Equity", "Marché": "Market",
@@ -105,6 +120,7 @@ function buildAgentContext() {
     input: active.input, currency: active.country.currency, fx: active.country.fx,
     current_salary_lcy: active.input.salary, current_salary_usd: active.salaryUSD,
     proposed_salary_lcy: active.proposedLCY, proposed_salary_usd: active.targetUSD, increase_pct: active.increase,
+    policy: { scenario_cap_pct: active.policyCap, theoretical_need_usd: active.idealTargetUSD, residual_gap_usd: active.residualGapUSD, cap_applied: active.capApplied, rationale: active.rationaleCode },
     market: { p25_usd: active.p25, p50_usd: active.p50, p75_usd: active.p75, compa: active.marketCompa },
     peers: { count: active.peer.rows.length, scope: active.peer.label, median_usd: active.peerMedian, gap_pct: active.peerGap },
     country_benchmark: active.comparisons.country, job_benchmark: active.comparisons.job,
@@ -119,7 +135,7 @@ function buildAgentContext() {
   return JSON.stringify({
     note: "Données synthétiques MTN Reward (entraînement).",
     response_language: state.locale === "en" ? "English" : "French",
-    config: { targetCompa: CONFIG.targetCompa, equityGap: CONFIG.equityGap, retentionHigh: CONFIG.retentionHigh, retentionMedium: CONFIG.retentionMedium, minCohort: CONFIG.minCohort },
+    config: { targetCompa: CONFIG.targetCompa, equityGap: CONFIG.equityGap, retentionHigh: CONFIG.retentionHigh, retentionMedium: CONFIG.retentionMedium, minCohort: CONFIG.minCohort, scenarioCaps: CONFIG.scenarioCaps },
     active_decision: activeDecision,
     batch_analysis: batch,
     model_governance: modelAnalytics(),
@@ -439,6 +455,12 @@ function analyzeRewardCase(raw) {
   const scenario = REWARD_SCENARIOS.some((s) => s.id === raw.scenario) ? raw.scenario : "Merit Increase";
   const scenarioDef = REWARD_SCENARIOS.find((s) => s.id === scenario);
   const input = { ...raw, scenario, candidateType: scenarioDef?.type || raw.candidateType || "Internal", salary: Number(raw.salary) };
+  const knownCountries = rows("01_Country_Config").map((x) => x.Country);
+  const knownGrades = new Set([...rows("02_Employee_Master").map((x) => x["Grade/Level"]), ...rows("04_Salary_Benchmarking_Agent").map((x) => x["Role/Level"])]);
+  const knownFamilies = new Set([...rows("02_Employee_Master").map((x) => x["Job Family"]), ...rows("04_Salary_Benchmarking_Agent").map((x) => x["Job Family"])]);
+  if (!knownCountries.includes(input.country)) throw new Error(L("Pays / OpCo inconnu dans la configuration.", "Unknown country / OpCo in configuration."));
+  if (!knownGrades.has(input.grade)) throw new Error(L("Grade inconnu dans les données Reward.", "Unknown grade in Reward data."));
+  if (!knownFamilies.has(input.family)) throw new Error(L("Job family inconnue dans les données Reward.", "Unknown job family in Reward data."));
   const c = countryAssumptions(input.country);
   if (!(input.salary > 0)) throw new Error(L("Saisissez un salaire actuel supérieur à zéro.", "Enter a current salary greater than zero."));
   const salaryUSD = input.salary / c.fx;
@@ -470,6 +492,9 @@ function analyzeRewardCase(raw) {
   const benchConfidence = avg(bench.rows.map((o) => o["Confidence Score"])) ?? 0;
 
   const marketCompa = p50 ? salaryUSD / p50 : null;
+  const salaryReference = p50 || peerMedian;
+  const salaryReferenceRatio = salaryReference ? salaryUSD / salaryReference : null;
+  const salaryInputFlag = salaryReferenceRatio != null && (salaryReferenceRatio < 0.30 || salaryReferenceRatio > 3);
   const peerGap = peerMedian ? salaryUSD / peerMedian - 1 : null;
   const genderRoleGap = genderMedian && otherGenderMedian ? genderMedian / otherGenderMedian - 1 : null;
   const candidateEquityGap = peerMedian ? salaryUSD / peerMedian - 1 : null;
@@ -490,54 +515,81 @@ function analyzeRewardCase(raw) {
 
   const marketAnchor = p50 || peerMedian || salaryUSD;
   const peerAnchor = peerMedian || marketAnchor;
-  let targetUSD;
+  let idealTargetUSD;
+  let rationaleCode;
   switch (scenario) {
     case "External Recruitment": {
-      const attractionFloor = salaryUSD * (1 + c.inflation + scarcity * 0.5);
-      targetUSD = Math.max(salaryUSD, p25 || 0, marketAnchor, attractionFloor);
+      const attractionUplift = clamp(Math.max(0.05, c.inflation + scarcity * 0.25), 0.05, 0.15);
+      const attractionFloor = salaryUSD * (1 + attractionUplift);
+      idealTargetUSD = Math.max(salaryUSD, p25 || 0, marketAnchor, attractionFloor);
+      rationaleCode = "market_attraction";
       break;
     }
-    case "Promotion":
-      targetUSD = Math.max(salaryUSD * (1 + Math.max(c.budget, 0.08)), marketAnchor * 0.95, peerAnchor);
+    case "Promotion": {
+      const promotionFloor = salaryUSD * (1 + Math.max(c.budget, 0.08));
+      idealTargetUSD = Math.max(promotionFloor, p25 || 0, marketAnchor * CONFIG.targetCompa, peerAnchor);
+      rationaleCode = "promotion_market_entry";
       break;
+    }
     case "Counter-offer":
-      targetUSD = Math.max(salaryUSD * (1 + Math.max(c.budget, 0.08)), marketAnchor, peerAnchor);
+      idealTargetUSD = Math.max(salaryUSD * (1 + Math.max(c.budget, 0.08)), marketAnchor, peerAnchor);
+      rationaleCode = "retention_market_alignment";
       break;
     case "Market Adjustment":
-      targetUSD = Math.max(salaryUSD, marketAnchor * CONFIG.targetCompa);
+      idealTargetUSD = Math.max(salaryUSD, marketAnchor * CONFIG.targetCompa);
+      rationaleCode = "market_gap_closure";
       break;
     case "Equity Correction":
-      targetUSD = Math.max(salaryUSD, peerAnchor);
+      idealTargetUSD = Math.max(salaryUSD, peerAnchor);
+      rationaleCode = "peer_equity_alignment";
       break;
     case "Merit Increase":
     default: {
-      const meritBase = salaryUSD * (1 + c.budget);
-      const structuralFloor = marketCompa != null && marketCompa < CONFIG.targetCompa ? marketAnchor * CONFIG.targetCompa : salaryUSD;
-      targetUSD = Math.max(meritBase, structuralFloor, equityFlag ? peerAnchor : salaryUSD);
+      // Sans performance individuelle en entrée, le budget pays est l'estimation
+      // neutre. Les écarts marché/équité sont signalés mais traités dans leurs
+      // scénarios dédiés, afin d'éviter un rattrapage massif déguisé en merit.
+      idealTargetUSD = salaryUSD * (1 + Math.max(0, c.budget));
+      rationaleCode = "country_budget_neutral_merit";
       break;
     }
   }
   if (["Counter-offer", "External Recruitment"].includes(scenario)) {
-    if (riskCategory === "High") targetUSD *= 1.03;
-    else if (riskCategory === "Medium") targetUSD *= 1.015;
+    if (riskCategory === "High") idealTargetUSD *= 1.03;
+    else if (riskCategory === "Medium") idealTargetUSD *= 1.015;
   }
-  if (p75 && salaryUSD <= p75) targetUSD = Math.min(targetUSD, p75);
+
+  const policyCap = scenarioIncreaseCap(scenario, c);
+  const policyCeilingUSD = salaryUSD * (1 + policyCap);
+  // Si le salaire est déjà au-dessus du P75, aucune nouvelle hausse de base
+  // n'est proposée sans exception explicite. Une rémunération variable peut
+  // être étudiée hors de ce moteur de salaire de base.
+  const rangeCeilingUSD = p75 ? Math.max(salaryUSD, p75) : Infinity;
+  let targetUSD = Math.min(idealTargetUSD, policyCeilingUSD, rangeCeilingUSD);
   targetUSD = Math.max(targetUSD, salaryUSD);
+  const capApplied = idealTargetUSD > targetUSD + 0.01;
+  const policyCapApplied = idealTargetUSD > policyCeilingUSD + 0.01;
+  const marketCeilingApplied = Number.isFinite(rangeCeilingUSD) && idealTargetUSD > rangeCeilingUSD + 0.01;
+  const residualGapUSD = Math.max(0, idealTargetUSD - targetUSD);
 
   const increase = targetUSD / salaryUSD - 1;
-  const lowUSD = Math.max(salaryUSD, p25 || targetUSD * 0.97);
+  const lowUSD = Math.min(targetUSD, Math.max(salaryUSD, p25 || targetUSD * 0.97));
   const highUSD = Math.max(targetUSD, Math.min(p75 || targetUSD * 1.05, targetUSD * 1.08));
   const proposedLCY = targetUSD * c.fx;
   const lowLCY = lowUSD * c.fx;
   const highLCY = highUSD * c.fx;
-  const confidence = clamp(
+  const confidenceBase = clamp(
     (benchConfidence * bench.confidence * 0.55) + (Math.min(peer.rows.length / CONFIG.minCohort, 1) * peer.confidence * 0.3) + (retention.confidence * 0.15),
     0, 1,
   );
+  const confidence = salaryInputFlag ? confidenceBase * 0.5 : confidenceBase;
 
   const governance = [];
+  if (salaryInputFlag) governance.push("Anomalie de saisie possible — vérifier salaire annuel, devise et nombre de zéros avant décision");
   if (confidence < 0.65) governance.push("Validation Reward obligatoire — cohorte ou benchmark proxy");
   if (peer.insufficient) governance.push(`Cohorte sous le minimum de ${CONFIG.minCohort} personnes`);
+  if (scenario === "Merit Increase") governance.push("Merit indicatif — performance individuelle absente, budget pays utilisé comme estimation neutre");
+  if (policyCapApplied) governance.push(`Besoin théorique supérieur au plafond standard du scénario (${fmtPct(policyCap, 0)}) — reliquat à phaser ou à approuver en exception`);
+  if (marketCeilingApplied) governance.push("Plafond P75 atteint — aucune hausse de salaire de base au-delà sans exception Reward");
   if (increase > 0.25) governance.push("Approbation comité / executive selon délégation locale");
   else if (increase > 0.15) governance.push("Revue Reward et Finance");
   if (equityFlag) governance.push("Revue d'équité interne avant décision finale");
@@ -548,9 +600,11 @@ function analyzeRewardCase(raw) {
     input, country: c, salaryUSD, peer, bench, retention,
     peerMedian, peerMin, peerMax, peerGap,
     genderMedian, otherGenderMedian, genderRoleGap, candidateEquityGap, equityFlag, roleGenderFlag, equityAdjustment,
-    p25, p50, p75, marketCompa, scarcity, benchConfidence,
+    p25, p50, p75, marketCompa, scarcity, benchConfidence, salaryReferenceRatio, salaryInputFlag,
     externalDemand, criticalSkills, riskScore, riskCategory,
     targetUSD, proposedLCY, increase, lowUSD, highUSD, lowLCY, highLCY, confidence, governance, comparisons,
+    idealTargetUSD, policyCap, policyCeilingUSD, rangeCeilingUSD: Number.isFinite(rangeCeilingUSD) ? rangeCeilingUSD : null,
+    capApplied, policyCapApplied, marketCeilingApplied, residualGapUSD, rationaleCode,
     modelAnalytics: modelAnalytics(),
   };
   result.agents = runSpecialistAgents(result);
@@ -561,18 +615,18 @@ function analyzeRewardCase(raw) {
 function runSpecialistAgents(r) {
   const mk = (id, status, confidence, summary, metrics, flags = []) => ({ id, status, confidence: clamp(confidence, 0, 1), summary, metrics, flags });
   return {
-    salary_proposal: mk("salary_proposal", r.increase > 0.25 ? "review" : "pass", r.confidence,
+    salary_proposal: mk("salary_proposal", r.salaryInputFlag || r.capApplied || r.increase > 0.25 ? "review" : "pass", r.confidence,
       `Proposition ${Math.round(r.proposedLCY)} ${r.country.currency} / ${Math.round(r.targetUSD)} USD`,
-      { proposed_lcy: r.proposedLCY, proposed_usd: r.targetUSD, increase_pct: r.increase, low_lcy: r.lowLCY, high_lcy: r.highLCY },
-      r.increase > 0.25 ? ["increase_above_25pct"] : []),
+      { proposed_lcy: r.proposedLCY, proposed_usd: r.targetUSD, increase_pct: r.increase, low_lcy: r.lowLCY, high_lcy: r.highLCY, theoretical_need_usd: r.idealTargetUSD, residual_gap_usd: r.residualGapUSD, scenario_cap_pct: r.policyCap },
+      [r.salaryInputFlag ? "possible_salary_input_error" : null, r.increase > 0.25 ? "increase_above_25pct" : null, r.policyCapApplied ? "scenario_cap_applied" : null, r.marketCeilingApplied ? "p75_ceiling_applied" : null].filter(Boolean)),
     benchmarking: mk("benchmarking", r.p50 == null || r.bench.insufficient ? "review" : "pass", r.benchConfidence * r.bench.confidence,
       `P25 ${Math.round(r.p25 || 0)} · P50 ${Math.round(r.p50 || 0)} · P75 ${Math.round(r.p75 || 0)} USD`,
       { p25_usd: r.p25, p50_usd: r.p50, p75_usd: r.p75, compa_ratio: r.marketCompa, scope: r.bench.label },
       r.p50 == null ? ["market_data_missing"] : (r.bench.insufficient ? ["benchmark_proxy"] : [])),
-    increase_planning: mk("increase_planning", r.increase > r.country.budget + 0.05 ? "review" : "pass", 0.85,
+    increase_planning: mk("increase_planning", r.capApplied || r.increase > r.country.budget + 0.05 ? "review" : "pass", 0.85,
       `Scénario ${r.input.scenario}; budget pays ${fmtPct(r.country.budget)}`,
-      { scenario: r.input.scenario, country_budget_pct: r.country.budget, inflation_pct: r.country.inflation, scarcity_pct: r.scarcity },
-      r.increase > r.country.budget + 0.05 ? ["above_country_budget"] : []),
+      { scenario: r.input.scenario, country_budget_pct: r.country.budget, inflation_pct: r.country.inflation, scarcity_pct: r.scarcity, scenario_cap_pct: r.policyCap, residual_gap_usd: r.residualGapUSD },
+      [r.increase > r.country.budget + 0.05 ? "above_country_budget" : null, r.capApplied ? "staged_adjustment_required" : null].filter(Boolean)),
     pay_equity: mk("pay_equity", r.equityFlag || r.roleGenderFlag || r.peer.insufficient ? "review" : "pass", r.peer.confidence,
       r.genderRoleGap == null ? "Échantillon genre insuffisant" : `Écart agrégé ${fmtPct(r.genderRoleGap)}`,
       { peer_gap_pct: r.peerGap, gender_gap_pct: r.genderRoleGap, controlled_gender_gap_pct: r.modelAnalytics.payEquity.controlledGap, peer_count: r.peer.rows.length, minimum_cohort: CONFIG.minCohort, equity_adjustment_usd: r.equityAdjustment },
@@ -590,6 +644,8 @@ function orchestrateAgentResults(r) {
   if (r.p50 && r.peerMedian && Math.abs(r.p50 / r.peerMedian - 1) > 0.10) conflicts.push({ code: "market_internal_divergence", explanation: "Le benchmark marché et la médiane interne divergent de plus de 10%.", arbitration: "La borne de grade et l’équité interne encadrent la pression marché." });
   if (r.increase > r.country.budget + 0.05) conflicts.push({ code: "budget_recommendation_gap", explanation: "La recommandation dépasse le budget pays de plus de 5 points.", arbitration: "Le besoin structurel est conservé mais passe en exception Finance/Reward." });
   if (r.riskCategory === "High" && r.marketCompa != null && r.marketCompa < CONFIG.targetCompa) conflicts.push({ code: "retention_market_pressure", explanation: "Risque élevé et positionnement sous le marché se renforcent.", arbitration: "Prioriser une revue accélérée sans dépasser le P75 ni la délégation." });
+  if (r.capApplied) conflicts.push({ code: "policy_limited_alignment", explanation: "Le besoin théorique dépasse la recommandation applicable dans ce scénario.", arbitration: "Appliquer le montant recommandé maintenant et soumettre le reliquat à phasage ou approbation d’exception." });
+  if (r.salaryInputFlag) conflicts.push({ code: "salary_input_anomaly", explanation: "Le salaire saisi est très éloigné du repère P50/pairs.", arbitration: "Suspendre la recommandation finale et vérifier annualisation, devise et ordre de grandeur." });
   const reviewAgents = agents.filter((a) => a.status !== "pass").map((a) => a.id);
   const exception = reviewAgents.length > 0 || conflicts.length > 0 || r.confidence < 0.65 || r.increase > 0.15;
   return {
@@ -631,6 +687,12 @@ function conflictText(c) {
     retention_market_pressure: [
       "Risque élevé et positionnement sous le marché se renforcent.", "Prioriser une revue accélérée sans dépasser le P75 ni la délégation.",
       "High risk and below-market positioning reinforce each other.", "Prioritise an accelerated review without exceeding P75 or delegated authority."],
+    policy_limited_alignment: [
+      "Le besoin théorique dépasse la recommandation applicable dans ce scénario.", "Appliquer le montant recommandé maintenant et soumettre le reliquat à phasage ou approbation d’exception.",
+      "The theoretical need exceeds the recommendation applicable to this scenario.", "Apply the recommended amount now and submit the residual for phasing or exception approval."],
+    salary_input_anomaly: [
+      "Le salaire saisi est très éloigné du repère P50/pairs.", "Suspendre la recommandation finale et vérifier annualisation, devise et ordre de grandeur.",
+      "The entered salary is far from the P50/peer reference.", "Pause the final recommendation and verify annualisation, currency and order of magnitude."],
   }[c.code];
   return copy ? { explanation: L(copy[0], copy[2]), arbitration: L(copy[1], copy[3]) } : c;
 }
@@ -638,12 +700,16 @@ function conflictText(c) {
 function governanceText(g) {
   if (state.locale !== "en") return g;
   if (g.startsWith("Cohorte sous le minimum")) return `Cohort below the minimum of ${CONFIG.minCohort} people`;
+  if (g.startsWith("Besoin théorique supérieur")) return `Theoretical need above the standard scenario cap (${fmtPct(Number((g.match(/\((\d+)%\)/) || [])[1] || 0) / 100, 0)}) — residual must be phased or approved as an exception`;
   const translations = {
     "Approbation comité / executive selon délégation locale": "Committee/executive approval according to local delegation",
     "Revue Reward et Finance": "Reward and Finance review",
     "Revue d'équité interne avant décision finale": "Internal equity review before final decision",
     "Revue Pay Gender Equity — écart agrégé supérieur au seuil": "Pay Gender Equity review — aggregate gap above threshold",
     "Décision dans les seuils — approbation selon délégation locale": "Decision within thresholds — approval under local delegation",
+    "Merit indicatif — performance individuelle absente, budget pays utilisé comme estimation neutre": "Indicative merit — individual performance is unavailable, so the country budget is used as a neutral estimate",
+    "Plafond P75 atteint — aucune hausse de salaire de base au-delà sans exception Reward": "P75 ceiling reached — no base-salary increase above it without a Reward exception",
+    "Anomalie de saisie possible — vérifier salaire annuel, devise et nombre de zéros avant décision": "Possible input anomaly — verify annual salary, currency and number of zeros before making a decision",
   };
   return translations[g] || g;
 }
@@ -908,7 +974,9 @@ function decisionResultSections(r) {
     ]],
     ["Recommandation salariale", [
       ["Salaire proposé (LCY)", r.proposedLCY], ["Salaire proposé (USD)", r.targetUSD],
-      ["Augmentation recommandée", r.increase], ["Borne basse LCY", r.lowLCY], ["Borne basse USD", r.lowUSD], ["Borne haute LCY", r.highLCY], ["Borne haute USD", r.highUSD],
+      ["Augmentation recommandée", r.increase], ["Plafond scénario", r.policyCap],
+      ["Besoin théorique USD", r.idealTargetUSD], ["Reliquat non appliqué USD", r.residualGapUSD],
+      ["Borne basse LCY", r.lowLCY], ["Borne basse USD", r.lowUSD], ["Borne haute LCY", r.highLCY], ["Borne haute USD", r.highUSD],
     ]],
     ["Benchmark marché", [
       ["Minimum / P25 USD", r.p25], ["Médiane / P50 USD", r.p50], ["Maximum / P75 USD", r.p75],
@@ -950,11 +1018,11 @@ function decisionNarrative(r) {
   const equityText = r.equityFlag
     ? L(`écart interne défavorable de ${fmtPct(Math.abs(r.candidateEquityGap))}`, `adverse internal gap of ${fmtPct(Math.abs(r.candidateEquityGap))}`)
     : L("pas d'écart individuel matériel au seuil configuré", "no material individual gap at the configured threshold");
-  return `<strong>${L("Recommandation consolidée", "Consolidated recommendation")}</strong><br>
+  return `<strong>${r.salaryInputFlag ? L("Recommandation suspendue — donnée à vérifier", "Recommendation paused — verify input") : L("Recommandation consolidée", "Consolidated recommendation")}</strong><br>
     ${L("Proposer", "Propose")} <strong>${fmtMoney(r.proposedLCY, r.country.currency)}</strong> (${fmtUSD(r.targetUSD)}), soit
     <strong>+${fmtPct(r.increase)}</strong>. ${L("La recommandation combine", "The recommendation combines")} ${marketText}, ${L("la médiane des pairs", "the peer median")},
     ${L("l'inflation", "inflation")} ${fmtPct(r.country.inflation)}, ${L("la rareté", "scarcity")} ${fmtPct(r.scarcity)} ${L("et le", "and")} ${riskKind}
-    ${r.riskCategory} (${r.riskScore}/100). Pay equity: ${equityText}.<br>
+    ${r.riskCategory} (${r.riskScore}/100). Pay equity: ${equityText}.${r.capApplied ? `<br><strong>${L("Réalisme budgétaire", "Budget realism")}:</strong> ${L("le besoin théorique", "the theoretical need")} ${fmtDual(r.idealTargetUSD, r.country)} ${L("a été limité par le plafond du scénario/P75. Reliquat à phaser", "was limited by the scenario/P75 cap. Residual to phase")}: ${fmtDual(r.residualGapUSD, r.country)}.` : ""}<br>
     <span class="decision-caveat">${L("Aide à la décision, pas approbation automatique", "Decision support, not automatic approval")}. ${L("Confiance", "Confidence")} ${fmtPct(r.confidence, 0)} ; ${esc(r.governance.map(governanceText).join(" · "))}.</span>`;
 }
 
@@ -965,6 +1033,7 @@ function comparisonDashboard(r) {
     [L("Benchmark pays", "Country benchmark"), r.comparisons.country.marketMedian, "country"],
     [L("Benchmark métier", "Job benchmark"), r.comparisons.job.marketMedian, "job"],
     [L("Marché P50", "Market P50"), r.p50, "market"],
+    ...(r.capApplied ? [[L("Besoin théorique", "Theoretical need"), r.idealTargetUSD, "need"]] : []),
     [L("Proposition", "Proposal"), r.targetUSD, "proposal"],
   ].filter((x) => num(x[1]) != null);
   const max = Math.max(...items.map((x) => x[1]), 1);
@@ -986,8 +1055,9 @@ function viewAdvisor() {
     const genderDetail = r.genderRoleGap == null ? L(`Échantillon insuffisant (${r.peer.rows.length} pairs)`, `Insufficient sample (${r.peer.rows.length} peers)`) : `${r.input.gender} vs ${L("autres genres", "other genders")} : ${(r.genderRoleGap > 0 ? "+" : "") + fmtPct(r.genderRoleGap)}`;
     const agentNames = { salary_proposal: "Salary Proposal", benchmarking: "Benchmarking", increase_planning: "Increase Planning", pay_equity: "Pay Equity", retention_risk: "Retention Risk" };
     result = `<div class="advisor-result-head"><div><span class="eyebrow">${L("Décision recommandée", "Recommended decision")}</span><h3>${fmtMoney(r.proposedLCY, r.country.currency)}</h3><p>${fmtUSD(r.targetUSD)} · +${fmtPct(r.increase)} · ${esc(scenarioLabel(r.input.scenario))}</p></div><div class="confidence"><span>${L("Confiance des données", "Data confidence")}</span><strong>${fmtPct(r.confidence, 0)}</strong><div class="meter ${r.confidence >= .75 ? "ok" : r.confidence >= .6 ? "warn" : "risk"}"><span style="width:${(r.confidence * 100).toFixed(0)}%"></span></div></div></div>
+      ${r.salaryInputFlag ? `<div class="decision-caveat"><strong>${L("RECOMMANDATION À SUSPENDRE", "PAUSE RECOMMENDATION")}</strong> — ${L("le salaire est très éloigné du P50/pairs. Vérifiez s’il est annuel, dans la bonne devise et sans zéro manquant.", "the salary is far from P50/peers. Verify that it is annual, in the correct currency and has no missing zero.")}</div>` : ""}
       <div class="decision-kpis">
-        <article><span>${L("Proposition", "Proposal")}</span><strong>+${fmtPct(r.increase)}</strong><small>${fmtMoney(r.lowLCY, r.country.currency)} – ${fmtMoney(r.highLCY, r.country.currency)}<br>${fmtUSD(r.lowUSD)} – ${fmtUSD(r.highUSD)}</small></article>
+        <article><span>${L("Proposition réaliste", "Realistic proposal")}</span><strong>+${fmtPct(r.increase)}</strong><small>${fmtMoney(r.lowLCY, r.country.currency)} – ${fmtMoney(r.highLCY, r.country.currency)}<br>${fmtUSD(r.lowUSD)} – ${fmtUSD(r.highUSD)}${r.capApplied ? `<br>${L("Reliquat", "Residual")}: ${fmtDual(r.residualGapUSD, r.country)}` : ""}</small></article>
         <article><span>${L("Position marché", "Market position")}</span><strong>${esc(marketPosition)}</strong><small>${r.marketCompa == null ? L("Pas de P50", "No P50") : "Compa-ratio " + fmtRatio(r.marketCompa)}</small></article>
         <article><span>${r.input.candidateType === "External" ? L("Risque d’attraction", "Attraction risk") : L("Risque de rétention", "Retention risk")}</span><strong>${badgeFor(r.riskCategory)}</strong><small>Score ${r.riskScore}/100</small></article>
         <article><span>Pay gender equity</span><strong>${badgeFor(r.roleGenderFlag ? "Review" : r.genderRoleGap == null ? "Insufficient data" : "Aligned")}</strong><small>${esc(genderDetail)}</small></article>
@@ -996,7 +1066,7 @@ function viewAdvisor() {
       <div class="advisor-sections">
         <section class="analysis-panel"><div class="panel-number">01</div><div><h4>${L("Comparaison aux pairs internes", "Internal peer comparison")}</h4><p class="source-scope">${esc(r.peer.label)} · ${r.peer.rows.length} ${L("pairs", "peers")}</p></div>${moneyList([[L("Minimum", "Minimum"), r.peerMin], [L("Médiane", "Median"), r.peerMedian], [L("Maximum", "Maximum"), r.peerMax]])}<dl class="result-list compact"><dt>${L("Écart du candidat", "Candidate gap")}</dt><dd>${r.peerGap == null ? "—" : (r.peerGap > 0 ? "+" : "") + fmtPct(r.peerGap)}</dd></dl></section>
         <section class="analysis-panel"><div class="panel-number">02</div><div><h4>${L("Benchmark marché", "Market benchmark")}</h4><p class="source-scope">${esc(r.bench.label)} · ${r.bench.rows.length} benchmark(s)</p></div>${moneyList([["P25", r.p25], ["P50", r.p50], ["P75", r.p75]])}</section>
-        <section class="analysis-panel"><div class="panel-number">03</div><div><h4>${L("Facteurs d’augmentation", "Increase factors")}</h4><p class="source-scope">${esc(r.input.country)} · ${esc(scenarioLabel(r.input.scenario))}</p></div><dl class="result-list"><dt>${L("Inflation", "Inflation")}</dt><dd>${fmtPct(r.country.inflation)}</dd><dt>${L("Budget pays", "Country budget")}</dt><dd>${fmtPct(r.country.budget)}</dd><dt>${L("Prime de rareté", "Scarcity premium")}</dt><dd>${fmtPct(r.scarcity)}</dd><dt>${L("Demande externe", "External demand")}</dt><dd>${fmtPct(r.externalDemand, 0)}</dd></dl></section>
+        <section class="analysis-panel"><div class="panel-number">03</div><div><h4>${L("Facteurs et garde-fous", "Factors and guardrails")}</h4><p class="source-scope">${esc(r.input.country)} · ${esc(scenarioLabel(r.input.scenario))}</p></div><dl class="result-list"><dt>${L("Inflation", "Inflation")}</dt><dd>${fmtPct(r.country.inflation)}</dd><dt>${L("Budget pays", "Country budget")}</dt><dd>${fmtPct(r.country.budget)}</dd><dt>${L("Plafond scénario", "Scenario cap")}</dt><dd>${fmtPct(r.policyCap, 0)}</dd><dt>${L("Besoin théorique", "Theoretical need")}</dt><dd>${fmtDual(r.idealTargetUSD, r.country)}</dd><dt>${L("Reliquat à phaser", "Residual to phase")}</dt><dd>${fmtDual(r.residualGapUSD, r.country)}</dd><dt>${L("Prime de rareté", "Scarcity premium")}</dt><dd>${fmtPct(r.scarcity)}</dd></dl></section>
         <section class="analysis-panel"><div class="panel-number">04</div><div><h4>${L("Équité contrôlée", "Controlled pay equity")}</h4><p class="source-scope">${L("Régression : grade, métier, pays, ancienneté, performance", "Regression: grade, job, country, tenure, performance")}</p></div><dl class="result-list"><dt>${L("Écart brut", "Raw gap")}</dt><dd>${fmtPct(r.modelAnalytics.payEquity.rawGap)}</dd><dt>${L("Écart contrôlé", "Controlled gap")}</dt><dd>${fmtPct(r.modelAnalytics.payEquity.controlledGap)}</dd><dt>${L("IC 95%", "95% CI")}</dt><dd>${fmtPct(r.modelAnalytics.payEquity.ciLow)} – ${fmtPct(r.modelAnalytics.payEquity.ciHigh)}</dd><dt>${L("Ajustement individuel", "Individual adjustment")}</dt><dd>${fmtDual(r.equityAdjustment, r.country)}</dd></dl></section>
         <section class="analysis-panel"><div class="panel-number">05</div><div><h4>${L("Benchmark pays", "Country benchmark")}</h4><p class="source-scope">${esc(r.comparisons.country.label)} · n=${r.comparisons.country.count}</p></div>${moneyList([[L("Médiane interne", "Internal median"), r.comparisons.country.salaryMedian], [L("Médiane marché", "Market median"), r.comparisons.country.marketMedian]])}</section>
         <section class="analysis-panel"><div class="panel-number">06</div><div><h4>${L("Benchmark métier", "Job benchmark")}</h4><p class="source-scope">${esc(r.comparisons.job.label)} · n=${r.comparisons.job.count}</p></div>${moneyList([[L("Médiane interne", "Internal median"), r.comparisons.job.salaryMedian], [L("Médiane marché", "Market median"), r.comparisons.job.marketMedian]])}</section>
@@ -1069,12 +1139,15 @@ function batchFlat(item) {
     Grade: i.grade, "Job Family": i.family, Gender: i.gender,
     "Current Salary LCY": i.salary, "Current Salary USD": r.salaryUSD,
     "Proposed Salary LCY": r.proposedLCY, "Proposed Salary USD": r.targetUSD, "Increase %": r.increase,
+    "Scenario Cap %": r.policyCap, "Theoretical Need LCY": r.idealTargetUSD * r.country.fx, "Theoretical Need USD": r.idealTargetUSD,
+    "Residual Gap LCY": r.residualGapUSD * r.country.fx, "Residual Gap USD": r.residualGapUSD, "Cap Applied": r.capApplied ? "Yes" : "No",
     "Range Low LCY": r.lowLCY, "Range Low USD": r.lowUSD, "Range High LCY": r.highLCY, "Range High USD": r.highUSD,
     "Peer Median LCY": r.peerMedian == null ? null : r.peerMedian * r.country.fx, "Peer Median USD": r.peerMedian,
     "Country Benchmark LCY": r.comparisons.country.marketMedian == null ? null : r.comparisons.country.marketMedian * r.country.fx, "Country Benchmark USD": r.comparisons.country.marketMedian,
     "Job Benchmark LCY": r.comparisons.job.marketMedian == null ? null : r.comparisons.job.marketMedian * r.country.fx, "Job Benchmark USD": r.comparisons.job.marketMedian,
     "Market P50 LCY": r.p50 == null ? null : r.p50 * r.country.fx, "Market P50 USD": r.p50,
     "Retention Risk Score": r.riskScore, "Risk Category": r.riskCategory, "Pay Equity Flag": r.equityFlag || r.roleGenderFlag ? "Review" : "Aligned",
+    "Salary Input Flag": r.salaryInputFlag ? "Review annualisation/currency" : "OK", "Salary vs Reference Ratio": r.salaryReferenceRatio,
     Confidence: r.confidence, Exception: item.exception ? "Yes" : "No", "Review Agents": r.orchestration.review_agents.join(", "),
     "Conflict Count": r.orchestration.conflicts.length, Governance: r.governance.join(" | "), Error: "",
   };
@@ -1831,6 +1904,7 @@ function copilotNLP(q) {
     body = `<strong>${L("Analyse du cas courant", "Current-case analysis")}</strong> — ${esc(scenarioLabel(active.input.scenario))}, ${esc(active.input.country)}, ${esc(active.input.grade)} / ${esc(active.input.family)}.<br>
       ${L("Salaire", "Salary")}: ${fmtMoney(active.input.salary, active.country.currency)} (${fmtUSD(active.salaryUSD)} USD) → <strong>${fmtMoney(active.proposedLCY, active.country.currency)} (${fmtUSD(active.targetUSD)} USD)</strong>, +${fmtPct(active.increase)}.<br>
       ${L("Benchmark pays", "Country benchmark")}: ${fmtDual(active.comparisons.country.marketMedian, active.country)} · ${L("benchmark métier", "job benchmark")}: ${fmtDual(active.comparisons.job.marketMedian, active.country)} · P50: ${fmtDual(active.p50, active.country)}.<br>
+      ${L("Garde-fou scénario", "Scenario guardrail")}: ${fmtPct(active.policyCap, 0)}${active.capApplied ? ` · ${L("besoin théorique", "theoretical need")} ${fmtDual(active.idealTargetUSD, active.country)} · ${L("reliquat à phaser", "residual to phase")} ${fmtDual(active.residualGapUSD, active.country)}` : ""}.<br>
       ${L("Décision orchestrateur", "Orchestrator decision")}: ${badgeFor(active.orchestration.decision === "auto_clear" ? "Aligned" : "Review")} ${esc(orchestrationExplanation(active))}
       ${conflicts ? `<ul>${conflicts}</ul>` : ""}<div class="agent-meta">${L("Réponse fondée sur le cas actif et les sorties structurées des cinq agents.", "Answer grounded in the active case and the five agents' structured outputs.")}</div>`;
     return chips + body;
@@ -2171,6 +2245,9 @@ function viewConfig() {
           <input type="number" step="0.01" min="0" max="1" data-cfg="driftWarn" value="${CONFIG.driftWarn}">
           <label>PSI — seuil dérive élevée</label>
           <input type="number" step="0.01" min="0" max="2" data-cfg="driftHigh" value="${CONFIG.driftHigh}">
+          <h3 style="margin-top:18px"><span class="accent">Plafonds standards par scénario</span></h3>
+          <p style="font-size:.72rem;color:var(--mtn-gray-4)">Plafonds de recommandation applicables avant exception. Merit utilise directement le budget du pays.</p>
+          ${Object.entries(CONFIG.scenarioCaps).map(([scenario, value]) => `<label>${esc(scenario)}</label><input type="number" step="0.01" min="0" max="1" data-cfg-scenario="${esc(scenario)}" value="${value}">`).join("")}
           <div class="config-actions">
             <button class="btn btn-dark" id="saveConfig">Enregistrer</button>
             <button class="btn" id="resetConfig">Réinitialiser</button>
@@ -2606,6 +2683,7 @@ function attachHandlers(tabId) {
   const saveBtn = document.getElementById("saveConfig");
   if (saveBtn) saveBtn.addEventListener("click", () => {
     document.querySelectorAll("[data-cfg]").forEach((el) => { CONFIG[el.dataset.cfg] = parseFloat(el.value); });
+    document.querySelectorAll("[data-cfg-scenario]").forEach((el) => { CONFIG.scenarioCaps[el.dataset.cfgScenario] = parseFloat(el.value); });
     document.querySelectorAll("[data-cfg-country]").forEach((el) => {
       const code = el.dataset.cfgCountry, k = el.dataset.k;
       CONFIG.countries[code] = CONFIG.countries[code] || {};

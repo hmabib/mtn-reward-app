@@ -78,7 +78,46 @@ const advisorHtml = run(`viewAdvisor()`);
 check("résultat consolidé des 5 agents", advisorHtml.includes("Recommandation consolidée") && advisorHtml.includes("Benchmark marché") && advisorHtml.includes("Pay gender equity"), advisorHtml.length + " chars");
 run(`state.decisionResult=null;`);
 
-// 2c. Batch, exceptions et gouvernance modèles
+// 2c. Audit de réalisme et d'équité du moteur de proposition
+console.log("\n== Salary Recommendation Realism Audit ==");
+const realism = run(`(() => {
+  const employees = rows("02_Employee_Master").slice(0, 60);
+  const scenarios = REWARD_SCENARIOS.map(s => s.id);
+  const stats = Object.fromEntries(scenarios.map(s => [s, { n: 0, maxIncrease: 0, capped: 0 }]));
+  let valid = true, noPayCuts = true, coherentRanges = true, withinCaps = true, withinP75 = true, fxExact = true;
+  for (const e of employees) for (const scenario of scenarios) {
+    const r = analyzeRewardCase({ country:e.Country, scenario, salary:e["Current Base Salary LCY"], grade:e["Grade/Level"], family:e["Job Family"], gender:e.Gender });
+    valid = valid && [r.salaryUSD,r.targetUSD,r.proposedLCY,r.increase,r.lowUSD,r.highUSD,r.policyCap,r.idealTargetUSD,r.residualGapUSD].every(Number.isFinite);
+    noPayCuts = noPayCuts && r.targetUSD + .01 >= r.salaryUSD;
+    coherentRanges = coherentRanges && r.lowUSD <= r.targetUSD + .01 && r.highUSD + .01 >= r.targetUSD;
+    withinCaps = withinCaps && r.increase <= r.policyCap + 1e-9;
+    withinP75 = withinP75 && (!r.p75 || r.targetUSD <= Math.max(r.salaryUSD, r.p75) + .01);
+    fxExact = fxExact && Math.abs(r.proposedLCY / r.country.fx - r.targetUSD) < .01;
+    stats[scenario].n++; stats[scenario].maxIncrease = Math.max(stats[scenario].maxIncrease, r.increase); if (r.capApplied) stats[scenario].capped++;
+  }
+  let genderInvariant = true;
+  for (const e of employees.slice(0, 20)) for (const scenario of scenarios) {
+    const base = { country:e.Country, scenario, salary:e["Current Base Salary LCY"], grade:e["Grade/Level"], family:e["Job Family"] };
+    const values = ["Female","Male","Non-binary","Not disclosed"].map(g => analyzeRewardCase({...base, gender:g}).targetUSD);
+    genderInvariant = genderInvariant && values.every(v => Math.abs(v - values[0]) < .0001);
+  }
+  return { cases: employees.length * scenarios.length, valid, noPayCuts, coherentRanges, withinCaps, withinP75, fxExact, genderInvariant, stats };
+})()`);
+check("360 simulations numériques valides", realism.cases === 360 && realism.valid, realism.cases + " cas");
+check("aucune baisse de salaire proposée", realism.noPayCuts);
+check("fourchettes cohérentes autour de la proposition", realism.coherentRanges);
+check("plafonds réalistes respectés par scénario", realism.withinCaps, JSON.stringify(realism.stats));
+check("aucune proposition au-delà du P75 sans salaire déjà supérieur", realism.withinP75);
+check("conversion devise locale / USD exacte", realism.fxExact);
+check("proposition strictement invariante au genre", realism.genderInvariant);
+const meritReality = run(`analyzeRewardCase({country:"South Africa",scenario:"Merit Increase",salary:900000,grade:"Manager",family:"Technology",gender:"Female"})`);
+check("merit réaliste : budget pays, pas rattrapage marché massif", Math.abs(meritReality.increase - meritReality.country.budget) < 1e-9 && meritReality.increase < .10, `${(meritReality.increase*100).toFixed(1)}%`);
+const inputAnomaly = run(`analyzeRewardCase({country:"South Africa",scenario:"Merit Increase",salary:9000,grade:"Manager",family:"Technology",gender:"Female"})`);
+check("anomalie mensuel/devise détectée et confiance réduite", inputAnomaly.salaryInputFlag && inputAnomaly.confidence < .5 && inputAnomaly.orchestration.decision === "exception");
+const invalidDimensionRejected = run(`(() => { try { analyzeRewardCase({country:"Atlantis",scenario:"Merit Increase",salary:900000,grade:"Manager",family:"Technology",gender:"Female"}); return false; } catch(e) { return /inconnu|unknown/i.test(e.message); } })()`);
+check("pays/grade/métier inconnus rejetés", invalidDimensionRejected);
+
+// 2d. Batch, exceptions et gouvernance modèles
 console.log("\n== Bulk Analysis & Model Governance ==");
 const bulk = run(`runBatchAnalysis(demoBatchRows(50), "test 50 cases")`);
 check("50 cas analysés", bulk.length === 50 && bulk.every(x => x.result || x.error), bulk.length + " cas");

@@ -31,6 +31,8 @@ Le conteneur sert la partie statique ; le Copilot bascule alors automatiquement 
 - **Reward Decision Studio (prioritaire)** : nouveau cas interne/externe à partir de 4 données candidat (salaire, grade, job family, genre) et du contexte pays ; comparaison pairs, P25/P50/P75, proposition d'augmentation, pay gender equity, risque rétention/attraction, confiance, gouvernance et export CSV/PDF.
 - **Analyse en masse** : import Excel/CSV jusqu'à 1 000 lignes, orchestration des cinq agents, dashboard pays/scénario/métier, export complet et file ne présentant par défaut que les exceptions aux Reward Partners.
 - **Six scénarios Reward** : promotion, recrutement externe, contre-offre, ajustement marché, correction d'équité et merit increase.
+- **Propositions réalistes** : plafonds standards configurables par scénario, respect du P75, aucune baisse de salaire, séparation entre proposition applicable et besoin théorique à phaser. Sans performance individuelle, le merit utilise le budget pays comme estimation neutre et ne réalise pas un rattrapage marché automatique.
+- **Contrôle des saisies** : détection d'un salaire probablement mensuel, dans une mauvaise devise ou avec un ordre de grandeur incohérent ; la recommandation est alors suspendue pour validation humaine.
 - **Orchestration multi-agent structurée** : chaque agent retourne statut, confiance, métriques et flags ; l'orchestrateur détecte les contradictions, documente l'arbitrage et classe le dossier en `auto_clear` ou `exception`.
 - **Gouvernance des modèles** : régression pay equity contrôlée, chemin de calibration sur départs historiques, minimum de cohorte, PSI de dérive et comparaison descriptive des scores par genre.
 - **Benchmarks enrichis** : comparaison exacte, benchmark pays et benchmark métier multi-pays, avec tous les montants en monnaie locale et en USD.
@@ -48,7 +50,7 @@ Le conteneur sert la partie statique ; le Copilot bascule alors automatiquement 
 - **Tris** : clic sur les en-têtes de colonnes (asc/desc).
 - **Édition** : double-clic sur une cellule ; persistance locale, réinitialisation depuis Configuration.
 - **Exports CSV** : chaque tableau exporte les lignes filtrées/triées (séparateur `;`, BOM, compatible Excel).
-- **Configuration** : compa-ratio cible, seuil pay equity, seuils de risque rétention, paramètres par pays.
+- **Configuration** : compa-ratio cible, seuil pay equity, seuils de risque rétention, paramètres par pays et plafonds standards par scénario.
 - **Deep-linking** : `index.html#exec-analytics`, `#exec-export`, `#person`, `#copilot`…
 - **Responsive** : parcours de décision, navigation, formulaires, cartes et tableaux adaptés aux écrans desktop, tablette et mobile.
 
@@ -80,7 +82,7 @@ Sans `OPENAI_API_KEY`, le Copilot bascule automatiquement sur le moteur local (r
 ## Tests
 
 ```bash
-node test_app.js   # nécessite Node.js ; vérifie rendu des vues, tri, exports, édition, copilot, ingestion Excel
+node test_app.js   # inclut un audit de réalisme sur 360 simulations, invariance au genre, plafonds, P75, devises et fourchettes
 ```
 
 ## Structure
