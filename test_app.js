@@ -46,7 +46,7 @@ const run = (code) => vm.runInContext(code, sandbox);
 
 // 1. Toutes les vues rendent du HTML non vide
 console.log("\n== Rendu des vues ==");
-const tabs = ["exec", "decision", "person", "proposal", "benchmark", "planning", "equity", "retention", "copilot", "employees", "config", "dict", "sources"];
+const tabs = ["advisor", "batch", "model", "exec", "decision", "person", "proposal", "benchmark", "planning", "equity", "retention", "copilot", "employees", "config", "dict", "sources"];
 for (const t of tabs) {
   let html = "", err = null;
   try { html = run(`state.tab="${t}"; (TABS.find(x=>x.id==="${t}").view)()`); } catch (e) { err = e; }
@@ -62,6 +62,36 @@ check("Coût total ≈ 762 187", Math.abs(totalCost - 762186.5852) < 1, totalCos
 check("10 cas High priority", master.filter((o) => o["Offer Priority"] === "High").length === 10);
 check("6 flags underpayment", master.filter((o) => String(o["Pay Equity Flag"] || "").includes("underpay")).length === 6);
 check("22 cas below market", master.filter((o) => String(o["Market Flag"] || "").includes("Below")).length === 22);
+
+// 2b. Assistant de décision à 4 informations
+console.log("\n== Reward Decision Studio ==");
+const rewardCase = run(`analyzeRewardCase({ country:"Congo B", candidateType:"Internal", scenario:"Counter-offer", salary:39000000, grade:"Manager", family:"Digital", gender:"Female" })`);
+check("minimum de cohorte appliqué avec fallback", rewardCase.peer.rows.length >= 5 && rewardCase.peer.label.includes("proxy") && rewardCase.bench.rows.length === 1, `${rewardCase.peer.rows.length} pairs / ${rewardCase.bench.rows.length} benchmark`);
+check("benchmark P25/P50/P75 disponible", rewardCase.p25 > 0 && rewardCase.p50 > rewardCase.p25 && rewardCase.p75 > rewardCase.p50, `${rewardCase.p25}/${rewardCase.p50}/${rewardCase.p75}`);
+check("proposition non destructive", rewardCase.proposedLCY >= rewardCase.input.salary && rewardCase.increase >= 0, `${rewardCase.proposedLCY.toFixed(0)} XAF`);
+check("risque et confiance bornés", rewardCase.riskScore >= 0 && rewardCase.riskScore <= 100 && rewardCase.confidence >= 0 && rewardCase.confidence <= 1, `${rewardCase.riskScore}/100 · ${(rewardCase.confidence * 100).toFixed(0)}%`);
+check("gouvernance explicite", Array.isArray(rewardCase.governance) && rewardCase.governance.length > 0, rewardCase.governance.join(" · "));
+check("cinq agents structurés", Object.keys(rewardCase.agents).length === 5 && rewardCase.orchestration && Array.isArray(rewardCase.orchestration.conflicts), Object.keys(rewardCase.agents).join(", "));
+check("benchmarks pays et métier", rewardCase.comparisons.country.count > 0 && rewardCase.comparisons.job.count > 0, `${rewardCase.comparisons.country.count}/${rewardCase.comparisons.job.count}`);
+run(`state.decisionDraft={ country:"Congo B", candidateType:"Internal", scenario:"Counter-offer", salary:"39000000", grade:"Manager", family:"Digital", gender:"Female" }; state.decisionResult=analyzeRewardCase(state.decisionDraft);`);
+const advisorHtml = run(`viewAdvisor()`);
+check("résultat consolidé des 5 agents", advisorHtml.includes("Recommandation consolidée") && advisorHtml.includes("Benchmark marché") && advisorHtml.includes("Pay gender equity"), advisorHtml.length + " chars");
+run(`state.decisionResult=null;`);
+
+// 2c. Batch, exceptions et gouvernance modèles
+console.log("\n== Bulk Analysis & Model Governance ==");
+const bulk = run(`runBatchAnalysis(demoBatchRows(50), "test 50 cases")`);
+check("50 cas analysés", bulk.length === 50 && bulk.every(x => x.result || x.error), bulk.length + " cas");
+check("sorties locales et USD exportables", (() => { const o = run(`batchFlat(state.batch.results.find(x=>x.result))`); return o["Current Salary LCY"] > 0 && o["Current Salary USD"] > 0 && o["Proposed Salary LCY"] > 0 && o["Proposed Salary USD"] > 0; })());
+check("file d'exceptions calculée", bulk.some(x => x.exception) && bulk.filter(x=>x.exception).every(x => x.result.orchestration.review_agents.length || x.result.confidence < .70 || x.result.orchestration.conflicts.length), `${bulk.filter(x=>x.exception).length} exceptions (cohortes synthétiques faibles)`);
+const modelGov = run(`modelAnalytics()`);
+check("régression pay equity contrôlée", modelGov.payEquity.n >= 50 && Number.isFinite(modelGov.payEquity.controlledGap) && modelGov.payEquity.controls.includes("grade"), `${modelGov.payEquity.n} observations`);
+check("calibration rétention honnête sans outcome", modelGov.retentionCalibration.status === "not_calibrated" && modelGov.retentionCalibration.requiredField, modelGov.retentionCalibration.status);
+check("monitoring dérive et couverture", Number.isFinite(modelGov.salaryPsi) && modelGov.cohortCoverage >= 0 && modelGov.cohortCoverage <= 1, `${modelGov.salaryPsi.toFixed(3)} / ${(modelGov.cohortCoverage*100).toFixed(0)}%`);
+check("dashboard batch rendu", run(`viewBatch()`).includes("Reward") && run(`viewBatch()`).includes("USD"));
+run(`state.locale="en";`);
+check("parcours bilingue anglais", run(`viewAdvisor()`).includes("A complete reward decision") && run(`viewBatch()`).includes("Bulk analysis"));
+run(`state.locale="fr";`);
 
 // 3. Tri
 console.log("\n== Tri ==");
@@ -115,6 +145,11 @@ const a3 = run(`copilotAnswer("What is the salary range for Senior Manager Procu
 check("copilot range SM Procurement Dubai", a3.includes("P25") || a3.includes("Dubai"));
 const a4 = run(`copilotAnswer("top retention risks")`);
 check("copilot retention", a4.includes("Top") && a4.includes("rétention"));
+run(`state.decisionResult=analyzeRewardCase({ country:"Congo B", candidateType:"Internal", scenario:"Counter-offer", salary:39000000, grade:"Manager", family:"Digital", gender:"Female" });`);
+const a5 = run(`copilotAnswer("pourquoi ce cas est une exception et quel est le benchmark métier ?")`);
+check("copilot contextuel sur le cas actif", a5.includes("Analyse du cas courant") && a5.includes("Benchmark pays") && a5.includes("USD"), a5.slice(0, 100));
+const a6 = run(`copilotAnswer("résume le batch et la file d'exceptions")`);
+check("copilot contextuel sur le batch", a6.includes("Analyse en masse") && a6.includes("exceptions"), a6.slice(0, 100));
 
 // 8. Narrative decision card
 console.log("\n== Decision card ==");

@@ -10,10 +10,14 @@
 let DATA = window.MTN_DATA || { templates: {}, offer: {} };
 
 const state = {
-  tab: "exec",
+  tab: "advisor",
+  locale: (() => { try { return localStorage.getItem("mtnRewardLocale") || "fr"; } catch { return "fr"; } })(),
   reportTab: "overview", // overview | analytics | export
   caseId: null,
   empId: null,
+  decisionDraft: { country: "South Africa", candidateType: "Internal", scenario: "Merit Increase", salary: "", grade: "Manager", family: "Technology", gender: "Female" },
+  decisionResult: null,
+  batch: { source: null, inputs: [], results: [], showAll: false },
   filters: {},          // tabId -> {search, country, family}
   sort: {},             // tabId -> {key, dir: 1|-1}
   copilotAnswer: null,
@@ -30,6 +34,9 @@ const DEFAULT_CONFIG = {
   equityGap: 0.05,
   retentionHigh: 70,
   retentionMedium: 40,
+  minCohort: 5,
+  driftWarn: 0.10,
+  driftHigh: 0.25,
   countries: {},
 };
 
@@ -43,6 +50,30 @@ function loadConfig() {
 }
 let CONFIG = loadConfig();
 function saveConfig() { localStorage.setItem(CONFIG_KEY, JSON.stringify(CONFIG)); }
+
+const L = (fr, en) => state.locale === "en" ? en : fr;
+const REWARD_SCENARIOS = [
+  { id: "Promotion", fr: "Promotion", en: "Promotion", type: "Internal" },
+  { id: "External Recruitment", fr: "Recrutement externe", en: "External recruitment", type: "External" },
+  { id: "Counter-offer", fr: "Contre-offre", en: "Counter-offer", type: "Internal" },
+  { id: "Market Adjustment", fr: "Ajustement marché", en: "Market adjustment", type: "Internal" },
+  { id: "Equity Correction", fr: "Correction d’équité", en: "Equity correction", type: "Internal" },
+  { id: "Merit Increase", fr: "Merit increase", en: "Merit increase", type: "Internal" },
+];
+const scenarioLabel = (id) => {
+  const s = REWARD_SCENARIOS.find((x) => x.id === id);
+  return s ? (state.locale === "en" ? s.en : s.fr) : id;
+};
+const EN_LABELS = {
+  "Pays": "Country", "Cas": "Case", "Employé": "Employee", "Nom": "Name", "Famille": "Job family", "Rôle": "Role", "Niveau": "Level", "Niveau proposé": "Proposed level",
+  "Raison": "Reason", "Salaire actuel": "Current salary", "Salaire proposé": "Proposed salary", "Augm. %": "Increase %", "Coût": "Cost", "Équité": "Equity", "Marché": "Market",
+  "Rétention": "Retention", "Gouvernance": "Governance", "Statut": "Status", "Salaire interne moy.": "Average internal salary", "Écart vs P50": "Gap vs P50", "Position": "Position",
+  "Action recommandée": "Recommended action", "Confiance": "Confidence", "Perf.": "Performance", "IA %": "AI %", "Override mgr %": "Manager override %", "Finale %": "Final %",
+  "Utilisation budget": "Budget use", "Segment": "Segment", "Genre": "Gender", "Salaire": "Salary", "Médiane pairs": "Peer median", "Écart pairs": "Peer gap", "Ajust. %": "Adjustment %",
+  "Ajust. USD": "Adjustment USD", "Sévérité": "Severity", "Score risque": "Risk score", "Comp. critiques": "Critical skills", "Demande ext.": "External demand", "Catégorie": "Category",
+  "Action salariale": "Pay action", "Budget rétention": "Retention budget", "Revue": "Review", "Embauche": "Hire date", "Salaire LCY": "Salary LCY", "Salaire USD": "Salary USD",
+};
+const uiLabel = (label) => state.locale === "en" ? (EN_LABELS[label] || label) : label;
 
 /* ---------------- Paramétrage de l'agent conversationnel ---------------- */
 const AGENT_KEY = "mtnRewardAgent";
@@ -69,9 +100,29 @@ function buildAgentContext() {
     const objs = rows(name);
     return { rowcount: objs.length, sample: objs.slice(0, limit) };
   };
+  const active = state.decisionResult;
+  const activeDecision = active ? {
+    input: active.input, currency: active.country.currency, fx: active.country.fx,
+    current_salary_lcy: active.input.salary, current_salary_usd: active.salaryUSD,
+    proposed_salary_lcy: active.proposedLCY, proposed_salary_usd: active.targetUSD, increase_pct: active.increase,
+    market: { p25_usd: active.p25, p50_usd: active.p50, p75_usd: active.p75, compa: active.marketCompa },
+    peers: { count: active.peer.rows.length, scope: active.peer.label, median_usd: active.peerMedian, gap_pct: active.peerGap },
+    country_benchmark: active.comparisons.country, job_benchmark: active.comparisons.job,
+    risk: { score: active.riskScore, category: active.riskCategory }, equity: { individual_gap: active.candidateEquityGap, gender_gap: active.genderRoleGap, controlled_gender_gap: active.modelAnalytics.payEquity.controlledGap },
+    agents: active.agents, orchestration: active.orchestration, governance: active.governance, confidence: active.confidence,
+  } : null;
+  const batch = state.batch.results.length ? {
+    source: state.batch.source, total: state.batch.results.length,
+    exceptions: state.batch.results.filter((x) => x.exception).length,
+    sample_exceptions: state.batch.results.filter((x) => x.exception).slice(0, 80).map(batchFlat),
+  } : null;
   return JSON.stringify({
     note: "Données synthétiques MTN Reward (entraînement).",
-    config: { targetCompa: CONFIG.targetCompa, equityGap: CONFIG.equityGap, retentionHigh: CONFIG.retentionHigh, retentionMedium: CONFIG.retentionMedium },
+    response_language: state.locale === "en" ? "English" : "French",
+    config: { targetCompa: CONFIG.targetCompa, equityGap: CONFIG.equityGap, retentionHigh: CONFIG.retentionHigh, retentionMedium: CONFIG.retentionMedium, minCohort: CONFIG.minCohort },
+    active_decision: activeDecision,
+    batch_analysis: batch,
+    model_governance: modelAnalytics(),
     country_config: pack("01_Country_Config", 20),
     offer_recap: pack("Offer Recap Master", 40),
     salary_proposals: pack("03_Salary_Proposal_Agent", 40),
@@ -122,6 +173,7 @@ function setEdit(sheetName, rowKey, field, value) {
   if (value === null || value === "") delete EDITS[sheetName][rowKey][field];
   else EDITS[sheetName][rowKey][field] = value;
   saveEdits();
+  MODEL_ANALYTICS_CACHE = null;
 }
 function countEdits() {
   let n = 0;
@@ -153,6 +205,146 @@ const isErr = (v) => typeof v === "string" && v.startsWith("#");
 // Helper : objets d'un onglet par son nom (éditions appliquées)
 const rows = (name) => rowsAsObjects(SHEET(name), name);
 
+/* Baseline immuable de la session : utilisé pour détecter la dérive après
+   chargement d'un nouveau fichier. Aucune donnée individuelle n'est persistée. */
+const MODEL_BASELINE = {
+  salary: rows("02_Employee_Master").map((o) => num(o["Current Salary USD"])).filter((v) => v != null),
+  risk: rows("07_Retention_Risk_Agent").map((o) => num(o["Retention Risk Score"])).filter((v) => v != null),
+};
+
+function solveLinearSystem(A, b) {
+  const n = A.length;
+  const m = A.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < n; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < n; r++) if (Math.abs(m[r][col]) > Math.abs(m[pivot][col])) pivot = r;
+    if (Math.abs(m[pivot][col]) < 1e-10) return null;
+    [m[col], m[pivot]] = [m[pivot], m[col]];
+    const d = m[col][col];
+    for (let j = col; j <= n; j++) m[col][j] /= d;
+    for (let r = 0; r < n; r++) if (r !== col) {
+      const f = m[r][col];
+      for (let j = col; j <= n; j++) m[r][j] -= f * m[col][j];
+    }
+  }
+  return m.map((row) => row[n]);
+}
+
+function invertMatrix(A) {
+  const n = A.length;
+  const inv = [];
+  for (let col = 0; col < n; col++) {
+    const e = new Array(n).fill(0); e[col] = 1;
+    const x = solveLinearSystem(A.map((r) => r.slice()), e);
+    if (!x) return null;
+    inv.push(x);
+  }
+  return inv[0].map((_, i) => inv.map((col) => col[i]));
+}
+
+function computePayEquityRegression() {
+  const data = rows("02_Employee_Master").filter((o) => num(o["Current Salary USD"]) > 0 && o.Gender);
+  const categories = (field) => uniq(data.map((o) => o[field])).slice(1);
+  const grades = categories("Grade/Level"), families = categories("Job Family"), countries = categories("Country");
+  const perfMap = { "Partially Meets": 0, "Meets": 1, "Exceeds": 2, "Outstanding": 3 };
+  const names = ["Intercept", "Female", "Tenure", "Performance", ...grades.map((v) => `Grade:${v}`), ...families.map((v) => `Family:${v}`), ...countries.map((v) => `Country:${v}`)];
+  const X = data.map((o) => {
+    const hire = o["Hire Date"] ? new Date(o["Hire Date"]) : null;
+    const tenure = hire && !isNaN(hire) ? Math.max(0, (Date.now() - hire.getTime()) / 31557600000) : 0;
+    return [1, String(o.Gender).toLowerCase() === "female" ? 1 : 0, tenure, perfMap[o["Performance Rating"]] ?? 1,
+      ...grades.map((v) => o["Grade/Level"] === v ? 1 : 0), ...families.map((v) => o["Job Family"] === v ? 1 : 0), ...countries.map((v) => o.Country === v ? 1 : 0)];
+  });
+  const y = data.map((o) => Math.log(o["Current Salary USD"]));
+  const p = names.length, n = X.length;
+  const xtx = Array.from({ length: p }, () => new Array(p).fill(0));
+  const xty = new Array(p).fill(0);
+  for (let i = 0; i < n; i++) for (let a = 0; a < p; a++) {
+    xty[a] += X[i][a] * y[i];
+    for (let b = 0; b < p; b++) xtx[a][b] += X[i][a] * X[i][b];
+  }
+  for (let i = 1; i < p; i++) xtx[i][i] += 1e-6;
+  const beta = solveLinearSystem(xtx.map((r) => r.slice()), xty);
+  if (!beta) return { status: "unavailable", reason: "Matrice non inversible", n };
+  const fitted = X.map((row) => row.reduce((s, v, j) => s + v * beta[j], 0));
+  const meanY = avg(y), sse = y.reduce((s, v, i) => s + (v - fitted[i]) ** 2, 0), sst = y.reduce((s, v) => s + (v - meanY) ** 2, 0);
+  const inv = invertMatrix(xtx);
+  const mse = sse / Math.max(1, n - p);
+  const se = inv ? Math.sqrt(Math.max(0, inv[1][1] * mse)) : null;
+  const gap = Math.exp(beta[1]) - 1;
+  const female = data.filter((o) => String(o.Gender).toLowerCase() === "female");
+  const male = data.filter((o) => String(o.Gender).toLowerCase() === "male");
+  const rawGap = median(female.map((o) => o["Current Salary USD"])) / median(male.map((o) => o["Current Salary USD"])) - 1;
+  const enough = female.length >= CONFIG.minCohort && male.length >= CONFIG.minCohort && n >= 50;
+  return {
+    status: enough ? "validated_sample" : "insufficient_sample", n, predictors: p - 1,
+    femaleN: female.length, maleN: male.length, rawGap, controlledGap: gap,
+    ciLow: se == null ? null : Math.exp(beta[1] - 1.96 * se) - 1,
+    ciHigh: se == null ? null : Math.exp(beta[1] + 1.96 * se) - 1,
+    r2: sst ? 1 - sse / sst : null,
+    controls: ["grade", "job family", "country", "tenure", "performance"],
+  };
+}
+
+function computeRetentionCalibration() {
+  const data = rows("07_Retention_Risk_Agent");
+  const labelCandidates = ["Left Within 12M", "Exit Within 12M", "Historical Exit", "Exit Outcome", "Leaver"];
+  const label = labelCandidates.find((k) => data.some((o) => o[k] != null));
+  if (!label) return { status: "not_calibrated", n: data.length, reason: "Variable de départ historique absente", requiredField: "Left Within 12M (0/1)" };
+  const parsed = data.map((o) => {
+    const raw = o[label];
+    const outcome = raw === 1 || raw === true || /^(1|yes|true|left|leaver)$/i.test(String(raw)) ? 1 : 0;
+    return { outcome, score: clamp((num(o["Retention Risk Score"]) || 0) / 100, 0.001, 0.999) };
+  });
+  const positives = parsed.filter((o) => o.outcome === 1).length;
+  if (parsed.length < 30 || positives < CONFIG.minCohort || parsed.length - positives < CONFIG.minCohort) return { status: "insufficient_sample", n: parsed.length, positives, label };
+  const brier = avg(parsed.map((o) => (o.score - o.outcome) ** 2));
+  const buckets = [0, 0.2, 0.4, 0.6, 0.8].map((lo) => {
+    const a = parsed.filter((o) => o.score >= lo && o.score < lo + 0.2);
+    return { band: `${Math.round(lo * 100)}–${Math.round((lo + 0.2) * 100)}`, n: a.length, predicted: avg(a.map((o) => o.score)), observed: avg(a.map((o) => o.outcome)) };
+  });
+  return { status: "calibrated", n: parsed.length, positives, label, brier, buckets };
+}
+
+function psi(reference, current) {
+  if (reference.length < 10 || current.length < 10) return null;
+  const sorted = reference.slice().sort((a, b) => a - b);
+  const cuts = Array.from({ length: 9 }, (_, i) => sorted[Math.floor(sorted.length * (i + 1) / 10)]);
+  const band = (v) => cuts.findIndex((c) => v <= c) < 0 ? cuts.length : cuts.findIndex((c) => v <= c);
+  let out = 0;
+  for (let i = 0; i <= cuts.length; i++) {
+    const a = Math.max(reference.filter((v) => band(v) === i).length / reference.length, 0.0001);
+    const b = Math.max(current.filter((v) => band(v) === i).length / current.length, 0.0001);
+    out += (b - a) * Math.log(b / a);
+  }
+  return out;
+}
+
+function computeModelMonitoring() {
+  const employees = rows("02_Employee_Master");
+  const retention = rows("07_Retention_Risk_Agent");
+  const salaryNow = employees.map((o) => num(o["Current Salary USD"])).filter((v) => v != null);
+  const riskNow = retention.map((o) => num(o["Retention Risk Score"])).filter((v) => v != null);
+  const salaryPsi = psi(MODEL_BASELINE.salary, salaryNow), riskPsi = psi(MODEL_BASELINE.risk, riskNow);
+  const groupCounts = {};
+  employees.forEach((o) => { const k = `${o.Country}|${o["Grade/Level"]}|${o["Job Family"]}`; groupCounts[k] = (groupCounts[k] || 0) + 1; });
+  const covered = employees.filter((o) => groupCounts[`${o.Country}|${o["Grade/Level"]}|${o["Job Family"]}`] >= CONFIG.minCohort).length;
+  const empGender = Object.fromEntries(employees.map((o) => [o["Employee ID"], o.Gender]));
+  const byGender = {};
+  retention.forEach((o) => { const g = empGender[o["Employee ID"]] || "Unknown"; byGender[g] = byGender[g] || []; if (num(o["Retention Risk Score"]) != null) byGender[g].push(o["Retention Risk Score"]); });
+  const genderRisk = Object.fromEntries(Object.entries(byGender).map(([g, a]) => [g, { n: a.length, average: avg(a) }]));
+  const driftStatus = (v) => v == null ? "unavailable" : v >= CONFIG.driftHigh ? "high" : v >= CONFIG.driftWarn ? "watch" : "stable";
+  return {
+    salaryPsi, riskPsi, salaryDrift: driftStatus(salaryPsi), riskDrift: driftStatus(riskPsi),
+    cohortCoverage: employees.length ? covered / employees.length : null, covered, total: employees.length,
+    genderRisk, payEquity: computePayEquityRegression(), retentionCalibration: computeRetentionCalibration(),
+  };
+}
+let MODEL_ANALYTICS_CACHE = null;
+function modelAnalytics() {
+  if (!MODEL_ANALYTICS_CACHE) MODEL_ANALYTICS_CACHE = computeModelMonitoring();
+  return MODEL_ANALYTICS_CACHE;
+}
+
 /* ---------------- Helpers format ---------------- */
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmtUSD = (v) => num(v) == null ? "—" : "$" + Math.round(v).toLocaleString("en-US");
@@ -161,6 +353,306 @@ const fmtPct = (v, d = 1) => num(v) == null ? "—" : (v * 100).toFixed(d) + "%"
 const fmtRatio = (v) => num(v) == null ? "—" : v.toFixed(2);
 const fmtDate = (v) => !v ? "—" : String(v).slice(0, 10);
 const clean = (v) => (v == null || isErr(v) || v === "" ? "—" : v);
+const fmtMoney = (v, currency = "USD") => {
+  if (num(v) == null) return "—";
+  try { return new Intl.NumberFormat("fr-FR", { style: "currency", currency, maximumFractionDigits: 0 }).format(v); }
+  catch { return `${Math.round(v).toLocaleString("fr-FR")} ${currency}`; }
+};
+const fmtDual = (usd, country) => num(usd) == null ? "—" : `${fmtMoney(usd * country.fx, country.currency)} · ${fmtUSD(usd)}`;
+
+const median = (values) => {
+  const a = values.map(num).filter((v) => v != null).sort((x, y) => x - y);
+  if (!a.length) return null;
+  const m = Math.floor(a.length / 2);
+  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+};
+const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+const avg = (values) => {
+  const a = values.map(num).filter((v) => v != null);
+  return a.length ? a.reduce((s, v) => s + v, 0) / a.length : null;
+};
+
+/* ---------------- Moteur de décision cas par cas ----------------
+   Calcul déterministe : il n'invente aucune donnée et relâche le cohortage
+   de façon explicite quand un segment exact est trop petit. */
+function bestCohort(objects, input, fields, minSize = 1) {
+  const scopes = [
+    { keys: ["country", "family", "grade"], label: "même pays, grade et job family", confidence: 1 },
+    { keys: ["country", "grade"], label: "même pays et grade (proxy job family)", confidence: 0.78 },
+    { keys: ["country", "family"], label: "même pays et job family (proxy grade)", confidence: 0.68 },
+    { keys: ["country"], label: "même pays (proxy élargi)", confidence: 0.5 },
+  ];
+  let bestThin = null;
+  for (const scope of scopes) {
+    const found = objects.filter((o) => scope.keys.every((k) => String(o[fields[k]] || "").toLowerCase() === String(input[k] || "").toLowerCase()));
+    if (found.length >= minSize) return { rows: found, ...scope, insufficient: false, minSize };
+    if (found.length && (!bestThin || found.length > bestThin.rows.length)) bestThin = { rows: found, ...scope };
+  }
+  if (bestThin) return { ...bestThin, label: `${bestThin.label} — cohorte insuffisante`, confidence: bestThin.confidence * 0.5, insufficient: true, minSize };
+  return { rows: [], keys: [], label: "aucune donnée comparable", confidence: 0 };
+}
+
+function extendedBenchmarks(input) {
+  const employees = rows("02_Employee_Master");
+  const market = rows("04_Salary_Benchmarking_Agent");
+  const same = (a, b) => String(a || "").toLowerCase() === String(b || "").toLowerCase();
+  const countryPeers = employees.filter((o) => same(o.Country, input.country) && same(o["Grade/Level"], input.grade));
+  const countryMarket = market.filter((o) => same(o.Country, input.country) && same(o["Role/Level"], input.grade));
+  const jobPeers = employees.filter((o) => same(o["Job Family"], input.family) && same(o["Grade/Level"], input.grade));
+  const jobMarket = market.filter((o) => same(o["Job Family"], input.family) && same(o["Role/Level"], input.grade));
+  const pack = (items, salaryField, p50Field = null) => ({
+    count: items.length,
+    salaryMedian: median(items.map((o) => o[salaryField])),
+    marketMedian: p50Field ? median(items.map((o) => o[p50Field])) : null,
+  });
+  return {
+    country: {
+      ...pack(countryPeers, "Current Salary USD"),
+      marketCount: countryMarket.length,
+      marketMedian: median(countryMarket.map((o) => o["Market P50 USD"])),
+      label: `${input.country} · ${input.grade}`,
+    },
+    job: {
+      ...pack(jobPeers, "Current Salary USD"),
+      marketCount: jobMarket.length,
+      marketMedian: median(jobMarket.map((o) => o["Market P50 USD"])),
+      label: `${input.family} · ${input.grade} · multi-pays`,
+    },
+  };
+}
+
+function countryAssumptions(country) {
+  const base = rows("01_Country_Config").find((c) => c.Country === country) || {};
+  const code = base["Market Code"];
+  const ov = CONFIG.countries[code] || {};
+  return {
+    code, currency: base.Currency || "USD",
+    fx: num(ov.fx) || num(base["FX to USD"]) || 1,
+    inflation: num(ov.inflation) ?? num(base["Synthetic Inflation"]) ?? 0,
+    budget: num(ov.budget) ?? num(base["Salary Increase Budget"]) ?? 0,
+    premium: num(ov.premium) ?? num(base["Market Premium"]) ?? 0,
+    riskWeight: num(ov.riskWeight) ?? num(base["AI Risk Weight"]) ?? 0.5,
+  };
+}
+
+function analyzeRewardCase(raw) {
+  const scenario = REWARD_SCENARIOS.some((s) => s.id === raw.scenario) ? raw.scenario : "Merit Increase";
+  const scenarioDef = REWARD_SCENARIOS.find((s) => s.id === scenario);
+  const input = { ...raw, scenario, candidateType: scenarioDef?.type || raw.candidateType || "Internal", salary: Number(raw.salary) };
+  const c = countryAssumptions(input.country);
+  if (!(input.salary > 0)) throw new Error(L("Saisissez un salaire actuel supérieur à zéro.", "Enter a current salary greater than zero."));
+  const salaryUSD = input.salary / c.fx;
+
+  const peer = bestCohort(rows("02_Employee_Master"), input, {
+    country: "Country", family: "Job Family", grade: "Grade/Level",
+  }, CONFIG.minCohort);
+  const bench = bestCohort(rows("04_Salary_Benchmarking_Agent"), input, {
+    country: "Country", family: "Job Family", grade: "Role/Level",
+  });
+  const retention = bestCohort(rows("07_Retention_Risk_Agent"), input, {
+    country: "Country", family: "Job Family", grade: "Level",
+  }, CONFIG.minCohort);
+  const comparisons = extendedBenchmarks(input);
+
+  const salaries = peer.rows.map((o) => o["Current Salary USD"]);
+  const peerMedian = median(salaries);
+  const peerMin = salaries.length ? Math.min(...salaries) : null;
+  const peerMax = salaries.length ? Math.max(...salaries) : null;
+  const sameGender = peer.rows.filter((o) => String(o.Gender).toLowerCase() === String(input.gender).toLowerCase());
+  const otherGender = peer.rows.filter((o) => String(o.Gender).toLowerCase() !== String(input.gender).toLowerCase());
+  const genderMedian = median(sameGender.map((o) => o["Current Salary USD"]));
+  const otherGenderMedian = median(otherGender.map((o) => o["Current Salary USD"]));
+
+  const p25 = median(bench.rows.map((o) => o["Market P25 USD"]));
+  const p50 = median(bench.rows.map((o) => o["Market P50 USD"]));
+  const p75 = median(bench.rows.map((o) => o["Market P75 USD"]));
+  const scarcity = avg(bench.rows.map((o) => o["Scarcity Premium"])) ?? c.premium;
+  const benchConfidence = avg(bench.rows.map((o) => o["Confidence Score"])) ?? 0;
+
+  const marketCompa = p50 ? salaryUSD / p50 : null;
+  const peerGap = peerMedian ? salaryUSD / peerMedian - 1 : null;
+  const genderRoleGap = genderMedian && otherGenderMedian ? genderMedian / otherGenderMedian - 1 : null;
+  const candidateEquityGap = peerMedian ? salaryUSD / peerMedian - 1 : null;
+  const equityFlag = candidateEquityGap != null && candidateEquityGap < -CONFIG.equityGap;
+  const roleGenderFlag = genderRoleGap != null && peer.keys.length === 3 && !peer.insufficient && Math.abs(genderRoleGap) > CONFIG.equityGap;
+  const equityAdjustment = equityFlag ? Math.max(0, peerMedian - salaryUSD) : 0;
+
+  const cohortRisk = median(retention.rows.map((o) => o["Retention Risk Score"]));
+  const externalDemand = avg(retention.rows.map((o) => o["External Demand Index"])) ?? 0.5;
+  const criticalSkills = avg(retention.rows.map((o) => o["Critical Skills Score"])) ?? 0.5;
+  const salaryPressure = p50 ? clamp(1 - salaryUSD / p50, 0, 1) : (peerMedian ? clamp(1 - salaryUSD / peerMedian, 0, 1) : 0);
+  const predictorRisk = clamp(
+    salaryPressure * 45 + externalDemand * 25 + criticalSkills * 15 + scarcity * 100 * 0.1 + c.riskWeight * 5,
+    0, 100,
+  );
+  const riskScore = Math.round(clamp(cohortRisk == null ? predictorRisk : cohortRisk * 0.55 + predictorRisk * 0.45, 0, 100));
+  const riskCategory = catOf(riskScore);
+
+  const marketAnchor = p50 || peerMedian || salaryUSD;
+  const peerAnchor = peerMedian || marketAnchor;
+  let targetUSD;
+  switch (scenario) {
+    case "External Recruitment": {
+      const attractionFloor = salaryUSD * (1 + c.inflation + scarcity * 0.5);
+      targetUSD = Math.max(salaryUSD, p25 || 0, marketAnchor, attractionFloor);
+      break;
+    }
+    case "Promotion":
+      targetUSD = Math.max(salaryUSD * (1 + Math.max(c.budget, 0.08)), marketAnchor * 0.95, peerAnchor);
+      break;
+    case "Counter-offer":
+      targetUSD = Math.max(salaryUSD * (1 + Math.max(c.budget, 0.08)), marketAnchor, peerAnchor);
+      break;
+    case "Market Adjustment":
+      targetUSD = Math.max(salaryUSD, marketAnchor * CONFIG.targetCompa);
+      break;
+    case "Equity Correction":
+      targetUSD = Math.max(salaryUSD, peerAnchor);
+      break;
+    case "Merit Increase":
+    default: {
+      const meritBase = salaryUSD * (1 + c.budget);
+      const structuralFloor = marketCompa != null && marketCompa < CONFIG.targetCompa ? marketAnchor * CONFIG.targetCompa : salaryUSD;
+      targetUSD = Math.max(meritBase, structuralFloor, equityFlag ? peerAnchor : salaryUSD);
+      break;
+    }
+  }
+  if (["Counter-offer", "External Recruitment"].includes(scenario)) {
+    if (riskCategory === "High") targetUSD *= 1.03;
+    else if (riskCategory === "Medium") targetUSD *= 1.015;
+  }
+  if (p75 && salaryUSD <= p75) targetUSD = Math.min(targetUSD, p75);
+  targetUSD = Math.max(targetUSD, salaryUSD);
+
+  const increase = targetUSD / salaryUSD - 1;
+  const lowUSD = Math.max(salaryUSD, p25 || targetUSD * 0.97);
+  const highUSD = Math.max(targetUSD, Math.min(p75 || targetUSD * 1.05, targetUSD * 1.08));
+  const proposedLCY = targetUSD * c.fx;
+  const lowLCY = lowUSD * c.fx;
+  const highLCY = highUSD * c.fx;
+  const confidence = clamp(
+    (benchConfidence * bench.confidence * 0.55) + (Math.min(peer.rows.length / CONFIG.minCohort, 1) * peer.confidence * 0.3) + (retention.confidence * 0.15),
+    0, 1,
+  );
+
+  const governance = [];
+  if (confidence < 0.65) governance.push("Validation Reward obligatoire — cohorte ou benchmark proxy");
+  if (peer.insufficient) governance.push(`Cohorte sous le minimum de ${CONFIG.minCohort} personnes`);
+  if (increase > 0.25) governance.push("Approbation comité / executive selon délégation locale");
+  else if (increase > 0.15) governance.push("Revue Reward et Finance");
+  if (equityFlag) governance.push("Revue d'équité interne avant décision finale");
+  if (roleGenderFlag) governance.push("Revue Pay Gender Equity — écart agrégé supérieur au seuil");
+  if (!governance.length) governance.push("Décision dans les seuils — approbation selon délégation locale");
+
+  const result = {
+    input, country: c, salaryUSD, peer, bench, retention,
+    peerMedian, peerMin, peerMax, peerGap,
+    genderMedian, otherGenderMedian, genderRoleGap, candidateEquityGap, equityFlag, roleGenderFlag, equityAdjustment,
+    p25, p50, p75, marketCompa, scarcity, benchConfidence,
+    externalDemand, criticalSkills, riskScore, riskCategory,
+    targetUSD, proposedLCY, increase, lowUSD, highUSD, lowLCY, highLCY, confidence, governance, comparisons,
+    modelAnalytics: modelAnalytics(),
+  };
+  result.agents = runSpecialistAgents(result);
+  result.orchestration = orchestrateAgentResults(result);
+  return result;
+}
+
+function runSpecialistAgents(r) {
+  const mk = (id, status, confidence, summary, metrics, flags = []) => ({ id, status, confidence: clamp(confidence, 0, 1), summary, metrics, flags });
+  return {
+    salary_proposal: mk("salary_proposal", r.increase > 0.25 ? "review" : "pass", r.confidence,
+      `Proposition ${Math.round(r.proposedLCY)} ${r.country.currency} / ${Math.round(r.targetUSD)} USD`,
+      { proposed_lcy: r.proposedLCY, proposed_usd: r.targetUSD, increase_pct: r.increase, low_lcy: r.lowLCY, high_lcy: r.highLCY },
+      r.increase > 0.25 ? ["increase_above_25pct"] : []),
+    benchmarking: mk("benchmarking", r.p50 == null || r.bench.insufficient ? "review" : "pass", r.benchConfidence * r.bench.confidence,
+      `P25 ${Math.round(r.p25 || 0)} · P50 ${Math.round(r.p50 || 0)} · P75 ${Math.round(r.p75 || 0)} USD`,
+      { p25_usd: r.p25, p50_usd: r.p50, p75_usd: r.p75, compa_ratio: r.marketCompa, scope: r.bench.label },
+      r.p50 == null ? ["market_data_missing"] : (r.bench.insufficient ? ["benchmark_proxy"] : [])),
+    increase_planning: mk("increase_planning", r.increase > r.country.budget + 0.05 ? "review" : "pass", 0.85,
+      `Scénario ${r.input.scenario}; budget pays ${fmtPct(r.country.budget)}`,
+      { scenario: r.input.scenario, country_budget_pct: r.country.budget, inflation_pct: r.country.inflation, scarcity_pct: r.scarcity },
+      r.increase > r.country.budget + 0.05 ? ["above_country_budget"] : []),
+    pay_equity: mk("pay_equity", r.equityFlag || r.roleGenderFlag || r.peer.insufficient ? "review" : "pass", r.peer.confidence,
+      r.genderRoleGap == null ? "Échantillon genre insuffisant" : `Écart agrégé ${fmtPct(r.genderRoleGap)}`,
+      { peer_gap_pct: r.peerGap, gender_gap_pct: r.genderRoleGap, controlled_gender_gap_pct: r.modelAnalytics.payEquity.controlledGap, peer_count: r.peer.rows.length, minimum_cohort: CONFIG.minCohort, equity_adjustment_usd: r.equityAdjustment },
+      [r.equityFlag ? "individual_equity_gap" : null, r.roleGenderFlag ? "gender_gap" : null, r.peer.insufficient ? "cohort_below_minimum" : null].filter(Boolean)),
+    retention_risk: mk("retention_risk", r.riskCategory === "High" || r.retention.insufficient ? "review" : "pass", r.retention.confidence,
+      `${r.input.candidateType === "External" ? "Attraction" : "Retention"} ${r.riskCategory} ${r.riskScore}/100`,
+      { score: r.riskScore, category: r.riskCategory, external_demand: r.externalDemand, critical_skills: r.criticalSkills, scope: r.retention.label },
+      [r.riskCategory === "High" ? "high_risk" : null, r.retention.insufficient ? "risk_cohort_below_minimum" : null].filter(Boolean)),
+  };
+}
+
+function orchestrateAgentResults(r) {
+  const agents = Object.values(r.agents);
+  const conflicts = [];
+  if (r.p50 && r.peerMedian && Math.abs(r.p50 / r.peerMedian - 1) > 0.10) conflicts.push({ code: "market_internal_divergence", explanation: "Le benchmark marché et la médiane interne divergent de plus de 10%.", arbitration: "La borne de grade et l’équité interne encadrent la pression marché." });
+  if (r.increase > r.country.budget + 0.05) conflicts.push({ code: "budget_recommendation_gap", explanation: "La recommandation dépasse le budget pays de plus de 5 points.", arbitration: "Le besoin structurel est conservé mais passe en exception Finance/Reward." });
+  if (r.riskCategory === "High" && r.marketCompa != null && r.marketCompa < CONFIG.targetCompa) conflicts.push({ code: "retention_market_pressure", explanation: "Risque élevé et positionnement sous le marché se renforcent.", arbitration: "Prioriser une revue accélérée sans dépasser le P75 ni la délégation." });
+  const reviewAgents = agents.filter((a) => a.status !== "pass").map((a) => a.id);
+  const exception = reviewAgents.length > 0 || conflicts.length > 0 || r.confidence < 0.65 || r.increase > 0.15;
+  return {
+    decision: exception ? "exception" : "auto_clear",
+    review_agents: reviewAgents,
+    conflicts,
+    explanation: exception
+      ? "Le dossier est présenté au Reward Partner car au moins un agent exige une revue ou une contradiction doit être arbitrée."
+      : "Les cinq agents convergent, les données sont suffisantes et les seuils de délégation ne sont pas dépassés.",
+  };
+}
+
+function agentSummaryText(a, r) {
+  if (!r) return a.summary;
+  switch (a.id) {
+    case "salary_proposal": return L(
+      `Proposition ${fmtMoney(r.proposedLCY, r.country.currency)} / ${fmtUSD(r.targetUSD)}`,
+      `Proposal ${fmtMoney(r.proposedLCY, r.country.currency)} / ${fmtUSD(r.targetUSD)}`);
+    case "benchmarking": return `P25 ${fmtUSD(r.p25 || 0)} · P50 ${fmtUSD(r.p50 || 0)} · P75 ${fmtUSD(r.p75 || 0)}`;
+    case "increase_planning": return L(
+      `Scénario ${scenarioLabel(r.input.scenario)} ; budget pays ${fmtPct(r.country.budget)}`,
+      `Scenario ${scenarioLabel(r.input.scenario)}; country budget ${fmtPct(r.country.budget)}`);
+    case "pay_equity": return r.genderRoleGap == null
+      ? L("Échantillon genre insuffisant", "Insufficient gender sample")
+      : L(`Écart agrégé ${fmtPct(r.genderRoleGap)}`, `Aggregate gap ${fmtPct(r.genderRoleGap)}`);
+    case "retention_risk": return `${r.input.candidateType === "External" ? L("Attraction", "Attraction") : L("Rétention", "Retention")} ${r.riskCategory} ${r.riskScore}/100`;
+    default: return a.summary;
+  }
+}
+
+function conflictText(c) {
+  const copy = {
+    market_internal_divergence: [
+      "Le benchmark marché et la médiane interne divergent de plus de 10%.", "La borne de grade et l’équité interne encadrent la pression marché.",
+      "The market benchmark and internal median diverge by more than 10%.", "Grade boundaries and internal equity constrain market pressure."],
+    budget_recommendation_gap: [
+      "La recommandation dépasse le budget pays de plus de 5 points.", "Le besoin structurel est conservé mais passe en exception Finance/Reward.",
+      "The recommendation exceeds the country budget by more than 5 points.", "The structural need is retained but routed as a Finance/Reward exception."],
+    retention_market_pressure: [
+      "Risque élevé et positionnement sous le marché se renforcent.", "Prioriser une revue accélérée sans dépasser le P75 ni la délégation.",
+      "High risk and below-market positioning reinforce each other.", "Prioritise an accelerated review without exceeding P75 or delegated authority."],
+  }[c.code];
+  return copy ? { explanation: L(copy[0], copy[2]), arbitration: L(copy[1], copy[3]) } : c;
+}
+
+function governanceText(g) {
+  if (state.locale !== "en") return g;
+  if (g.startsWith("Cohorte sous le minimum")) return `Cohort below the minimum of ${CONFIG.minCohort} people`;
+  const translations = {
+    "Approbation comité / executive selon délégation locale": "Committee/executive approval according to local delegation",
+    "Revue Reward et Finance": "Reward and Finance review",
+    "Revue d'équité interne avant décision finale": "Internal equity review before final decision",
+    "Revue Pay Gender Equity — écart agrégé supérieur au seuil": "Pay Gender Equity review — aggregate gap above threshold",
+    "Décision dans les seuils — approbation selon délégation locale": "Decision within thresholds — approval under local delegation",
+  };
+  return translations[g] || g;
+}
+
+function orchestrationExplanation(r) {
+  return r.orchestration.decision === "exception"
+    ? L("Le dossier est présenté au Reward Partner car au moins un agent exige une revue ou une contradiction doit être arbitrée.", "The case is routed to the Reward Partner because at least one agent requires review or a conflict must be resolved.")
+    : L("Les cinq agents convergent, les données sont suffisantes et les seuils de délégation ne sont pas dépassés.", "All five agents converge, the data is sufficient and delegated thresholds are not exceeded.");
+}
 
 /* ---------------- Badges ---------------- */
 function badgeFor(flag) {
@@ -216,12 +708,12 @@ function dataTable(objects, columns, opts = {}) {
   const headCells = columns.map((c) => {
     const arrow = s.key === c.key ? (s.dir === 1 ? " ▲" : " ▼") : "";
     const sortable = tab ? `data-sort="${esc(c.key)}" class="sortable ${c.num ? "num" : ""}"` : `class="${c.num ? "num" : ""}"`;
-    return `<th ${sortable}>${esc(c.label)}${arrow}</th>`;
+    return `<th ${sortable}>${esc(uiLabel(c.label))}${arrow}</th>`;
   }).join("");
 
   return `<div class="table-wrap"><table class="data" data-tab="${esc(tab)}">
     <thead>${groupRow}<tr>${headCells}</tr></thead>
-    <tbody>${rows || `<tr><td colspan="${columns.length}">Aucune donnée</td></tr>`}</tbody>
+    <tbody>${rows || `<tr><td colspan="${columns.length}">${L("Aucune donnée", "No data")}</td></tr>`}</tbody>
   </table></div>`;
 }
 function colSpan(groups, from) {
@@ -234,10 +726,10 @@ function colSpan(groups, from) {
 function filterBar(tab, { search = true, countries = [], families = [], exportFn = null } = {}) {
   const f = state.filters[tab] || {};
   return `<div class="filters">
-    ${search ? `<input type="search" placeholder="Rechercher…" data-f="search" value="${esc(f.search || "")}">` : ""}
-    ${countries.length ? `<select data-f="country"><option value="">Pays (tous)</option>${countries.map((c) => `<option ${f.country === c ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>` : ""}
-    ${families.length ? `<select data-f="family"><option value="">Job family (toutes)</option>${families.map((c) => `<option ${f.family === c ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>` : ""}
-    ${exportFn ? `<button class="btn btn-small" data-export="${exportFn}">Exporter CSV</button>` : ""}
+    ${search ? `<input type="search" placeholder="${L("Rechercher…", "Search…")}" data-f="search" value="${esc(f.search || "")}">` : ""}
+    ${countries.length ? `<select data-f="country"><option value="">${L("Pays (tous)", "Country (all)")}</option>${countries.map((c) => `<option ${f.country === c ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>` : ""}
+    ${families.length ? `<select data-f="family"><option value="">${L("Job family (toutes)", "Job family (all)")}</option>${families.map((c) => `<option ${f.family === c ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>` : ""}
+    ${exportFn ? `<button class="btn btn-small" data-export="${exportFn}">${L("Exporter CSV", "Export CSV")}</button>` : ""}
     <span class="count" data-count></span>
   </div>`;
 }
@@ -405,6 +897,235 @@ function drawScatter(id, points, opts = {}) {
 /* ==================================================================
    VUES
    ================================================================== */
+
+/* ---------- 0. Assistant de décision — saisie minimale ---------- */
+function decisionResultSections(r) {
+  return [
+    ["Contexte et saisie", [
+      ["Pays / OpCo", r.input.country], ["Type candidat", r.input.candidateType], ["Scénario Reward", r.input.scenario], ["Grade", r.input.grade],
+      ["Job family", r.input.family], ["Genre", r.input.gender], ["Salaire actuel (LCY)", r.input.salary],
+      ["Devise", r.country.currency], ["Salaire actuel (USD)", r.salaryUSD],
+    ]],
+    ["Recommandation salariale", [
+      ["Salaire proposé (LCY)", r.proposedLCY], ["Salaire proposé (USD)", r.targetUSD],
+      ["Augmentation recommandée", r.increase], ["Borne basse LCY", r.lowLCY], ["Borne basse USD", r.lowUSD], ["Borne haute LCY", r.highLCY], ["Borne haute USD", r.highUSD],
+    ]],
+    ["Benchmark marché", [
+      ["Minimum / P25 USD", r.p25], ["Médiane / P50 USD", r.p50], ["Maximum / P75 USD", r.p75],
+      ["Compa-ratio vs P50", r.marketCompa], ["Cohorte utilisée", r.bench.label],
+    ]],
+    ["Pairs internes et équité", [
+      ["Nombre de pairs", r.peer.rows.length], ["Médiane pairs USD", r.peerMedian], ["Écart vs pairs", r.peerGap],
+      ["Médiane même genre USD", r.genderMedian], ["Médiane autre genre USD", r.otherGenderMedian],
+      ["Écart genre du rôle", r.genderRoleGap], ["Ajustement équité USD", r.equityAdjustment],
+    ]],
+    ["Rétention et gouvernance", [
+      ["Score risque", r.riskScore], ["Catégorie", r.riskCategory], ["Confiance", r.confidence],
+      ["Inflation", r.country.inflation], ["Budget pays", r.country.budget], ["Prime de rareté", r.scarcity],
+      ...r.governance.map((g, i) => [`Règle ${i + 1}`, g]),
+    ]],
+    ["Benchmark pays", [
+      ["Périmètre", r.comparisons.country.label], ["Effectif interne", r.comparisons.country.count],
+      ["Médiane interne LCY", r.comparisons.country.salaryMedian == null ? null : r.comparisons.country.salaryMedian * r.country.fx], ["Médiane interne USD", r.comparisons.country.salaryMedian],
+      ["Médiane marché LCY", r.comparisons.country.marketMedian == null ? null : r.comparisons.country.marketMedian * r.country.fx], ["Médiane marché USD", r.comparisons.country.marketMedian],
+    ]],
+    ["Benchmark métier", [
+      ["Périmètre", r.comparisons.job.label], ["Effectif interne", r.comparisons.job.count],
+      ["Médiane interne LCY", r.comparisons.job.salaryMedian == null ? null : r.comparisons.job.salaryMedian * r.country.fx], ["Médiane interne USD", r.comparisons.job.salaryMedian],
+      ["Médiane marché LCY", r.comparisons.job.marketMedian == null ? null : r.comparisons.job.marketMedian * r.country.fx], ["Médiane marché USD", r.comparisons.job.marketMedian],
+    ]],
+    ["Orchestration multi-agent", [
+      ["Décision", r.orchestration.decision], ["Explication", r.orchestration.explanation],
+      ...Object.values(r.agents).map((a) => [`Agent ${a.id}`, `${a.status} · ${a.summary}`]),
+      ...r.orchestration.conflicts.map((c, i) => [`Contradiction ${i + 1}`, `${c.explanation} Arbitrage : ${c.arbitration}`]),
+    ]],
+  ];
+}
+
+function decisionNarrative(r) {
+  const external = r.input.candidateType === "External";
+  const riskKind = L(external ? "risque d'attraction / refus" : "risque de rétention", external ? "offer-acceptance risk" : "retention risk");
+  const marketText = r.marketCompa == null ? L("benchmark marché indisponible", "market benchmark unavailable") :
+    L(`compa-ratio ${fmtRatio(r.marketCompa)} vs médiane marché`, `compa-ratio ${fmtRatio(r.marketCompa)} versus market median`);
+  const equityText = r.equityFlag
+    ? L(`écart interne défavorable de ${fmtPct(Math.abs(r.candidateEquityGap))}`, `adverse internal gap of ${fmtPct(Math.abs(r.candidateEquityGap))}`)
+    : L("pas d'écart individuel matériel au seuil configuré", "no material individual gap at the configured threshold");
+  return `<strong>${L("Recommandation consolidée", "Consolidated recommendation")}</strong><br>
+    ${L("Proposer", "Propose")} <strong>${fmtMoney(r.proposedLCY, r.country.currency)}</strong> (${fmtUSD(r.targetUSD)}), soit
+    <strong>+${fmtPct(r.increase)}</strong>. ${L("La recommandation combine", "The recommendation combines")} ${marketText}, ${L("la médiane des pairs", "the peer median")},
+    ${L("l'inflation", "inflation")} ${fmtPct(r.country.inflation)}, ${L("la rareté", "scarcity")} ${fmtPct(r.scarcity)} ${L("et le", "and")} ${riskKind}
+    ${r.riskCategory} (${r.riskScore}/100). Pay equity: ${equityText}.<br>
+    <span class="decision-caveat">${L("Aide à la décision, pas approbation automatique", "Decision support, not automatic approval")}. ${L("Confiance", "Confidence")} ${fmtPct(r.confidence, 0)} ; ${esc(r.governance.map(governanceText).join(" · "))}.</span>`;
+}
+
+function comparisonDashboard(r) {
+  const items = [
+    [L("Salaire actuel", "Current salary"), r.salaryUSD, "current"],
+    [L("Médiane pairs", "Peer median"), r.peerMedian, "peer"],
+    [L("Benchmark pays", "Country benchmark"), r.comparisons.country.marketMedian, "country"],
+    [L("Benchmark métier", "Job benchmark"), r.comparisons.job.marketMedian, "job"],
+    [L("Marché P50", "Market P50"), r.p50, "market"],
+    [L("Proposition", "Proposal"), r.targetUSD, "proposal"],
+  ].filter((x) => num(x[1]) != null);
+  const max = Math.max(...items.map((x) => x[1]), 1);
+  return `<div class="comparison-chart">${items.map(([label, value, cls]) => `<div class="compare-row"><span>${esc(label)}</span><div class="compare-track"><i class="${cls}" style="width:${Math.max(4, value / max * 100).toFixed(1)}%"></i></div><strong>${fmtDual(value, r.country)}</strong></div>`).join("")}</div>`;
+}
+
+function viewAdvisor() {
+  const countries = uniq(rows("01_Country_Config").map((o) => o.Country));
+  const grades = uniq(rows("02_Employee_Master").map((o) => o["Grade/Level"]));
+  const families = uniq(rows("02_Employee_Master").map((o) => o["Job Family"]));
+  const d = state.decisionDraft, c = countryAssumptions(d.country), r = state.decisionResult;
+  const opts = (values, selected) => values.map((v) => `<option value="${esc(v)}" ${v === selected ? "selected" : ""}>${esc(v)}</option>`).join("");
+  const moneyList = (pairs) => `<dl class="result-list">${pairs.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${num(v) == null ? "—" : fmtDual(v, r.country)}</dd>`).join("")}</dl>`;
+
+  let result = `<div class="advisor-empty"><div class="advisor-empty-icon">AI</div><h3>${L("Prêt à analyser un nouveau cas", "Ready to analyse a new case")}</h3><p>${L("Les cinq agents croiseront les données du pays pour produire une recommandation unique et explicable.", "Five specialist agents will combine country data into one explainable recommendation.")}</p><div class="agent-flow"><span>1 · Salary proposal</span><span>2 · Benchmarking</span><span>3 · Increase planning</span><span>4 · Pay equity</span><span>5 · Retention risk</span></div></div>`;
+
+  if (r) {
+    const marketPosition = r.marketCompa == null ? L("Non disponible", "Unavailable") : r.marketCompa < 0.85 ? L("Sous le marché", "Below market") : r.marketCompa > 1.15 ? L("Au-dessus du marché", "Above market") : L("Dans le marché", "Within market");
+    const genderDetail = r.genderRoleGap == null ? L(`Échantillon insuffisant (${r.peer.rows.length} pairs)`, `Insufficient sample (${r.peer.rows.length} peers)`) : `${r.input.gender} vs ${L("autres genres", "other genders")} : ${(r.genderRoleGap > 0 ? "+" : "") + fmtPct(r.genderRoleGap)}`;
+    const agentNames = { salary_proposal: "Salary Proposal", benchmarking: "Benchmarking", increase_planning: "Increase Planning", pay_equity: "Pay Equity", retention_risk: "Retention Risk" };
+    result = `<div class="advisor-result-head"><div><span class="eyebrow">${L("Décision recommandée", "Recommended decision")}</span><h3>${fmtMoney(r.proposedLCY, r.country.currency)}</h3><p>${fmtUSD(r.targetUSD)} · +${fmtPct(r.increase)} · ${esc(scenarioLabel(r.input.scenario))}</p></div><div class="confidence"><span>${L("Confiance des données", "Data confidence")}</span><strong>${fmtPct(r.confidence, 0)}</strong><div class="meter ${r.confidence >= .75 ? "ok" : r.confidence >= .6 ? "warn" : "risk"}"><span style="width:${(r.confidence * 100).toFixed(0)}%"></span></div></div></div>
+      <div class="decision-kpis">
+        <article><span>${L("Proposition", "Proposal")}</span><strong>+${fmtPct(r.increase)}</strong><small>${fmtMoney(r.lowLCY, r.country.currency)} – ${fmtMoney(r.highLCY, r.country.currency)}<br>${fmtUSD(r.lowUSD)} – ${fmtUSD(r.highUSD)}</small></article>
+        <article><span>${L("Position marché", "Market position")}</span><strong>${esc(marketPosition)}</strong><small>${r.marketCompa == null ? L("Pas de P50", "No P50") : "Compa-ratio " + fmtRatio(r.marketCompa)}</small></article>
+        <article><span>${r.input.candidateType === "External" ? L("Risque d’attraction", "Attraction risk") : L("Risque de rétention", "Retention risk")}</span><strong>${badgeFor(r.riskCategory)}</strong><small>Score ${r.riskScore}/100</small></article>
+        <article><span>Pay gender equity</span><strong>${badgeFor(r.roleGenderFlag ? "Review" : r.genderRoleGap == null ? "Insufficient data" : "Aligned")}</strong><small>${esc(genderDetail)}</small></article>
+      </div>
+      <section class="pro-dashboard"><div class="dashboard-head"><div><span class="eyebrow">${L("Dashboard comparatif", "Comparison dashboard")}</span><h3>${L("Pays, métier et marché", "Country, job and market")}</h3></div><span class="badge ${r.orchestration.decision === "auto_clear" ? "ok" : "warn"}">${r.orchestration.decision === "auto_clear" ? "AUTO-CLEAR" : "EXCEPTION"}</span></div>${comparisonDashboard(r)}</section>
+      <div class="advisor-sections">
+        <section class="analysis-panel"><div class="panel-number">01</div><div><h4>${L("Comparaison aux pairs internes", "Internal peer comparison")}</h4><p class="source-scope">${esc(r.peer.label)} · ${r.peer.rows.length} ${L("pairs", "peers")}</p></div>${moneyList([[L("Minimum", "Minimum"), r.peerMin], [L("Médiane", "Median"), r.peerMedian], [L("Maximum", "Maximum"), r.peerMax]])}<dl class="result-list compact"><dt>${L("Écart du candidat", "Candidate gap")}</dt><dd>${r.peerGap == null ? "—" : (r.peerGap > 0 ? "+" : "") + fmtPct(r.peerGap)}</dd></dl></section>
+        <section class="analysis-panel"><div class="panel-number">02</div><div><h4>${L("Benchmark marché", "Market benchmark")}</h4><p class="source-scope">${esc(r.bench.label)} · ${r.bench.rows.length} benchmark(s)</p></div>${moneyList([["P25", r.p25], ["P50", r.p50], ["P75", r.p75]])}</section>
+        <section class="analysis-panel"><div class="panel-number">03</div><div><h4>${L("Facteurs d’augmentation", "Increase factors")}</h4><p class="source-scope">${esc(r.input.country)} · ${esc(scenarioLabel(r.input.scenario))}</p></div><dl class="result-list"><dt>${L("Inflation", "Inflation")}</dt><dd>${fmtPct(r.country.inflation)}</dd><dt>${L("Budget pays", "Country budget")}</dt><dd>${fmtPct(r.country.budget)}</dd><dt>${L("Prime de rareté", "Scarcity premium")}</dt><dd>${fmtPct(r.scarcity)}</dd><dt>${L("Demande externe", "External demand")}</dt><dd>${fmtPct(r.externalDemand, 0)}</dd></dl></section>
+        <section class="analysis-panel"><div class="panel-number">04</div><div><h4>${L("Équité contrôlée", "Controlled pay equity")}</h4><p class="source-scope">${L("Régression : grade, métier, pays, ancienneté, performance", "Regression: grade, job, country, tenure, performance")}</p></div><dl class="result-list"><dt>${L("Écart brut", "Raw gap")}</dt><dd>${fmtPct(r.modelAnalytics.payEquity.rawGap)}</dd><dt>${L("Écart contrôlé", "Controlled gap")}</dt><dd>${fmtPct(r.modelAnalytics.payEquity.controlledGap)}</dd><dt>${L("IC 95%", "95% CI")}</dt><dd>${fmtPct(r.modelAnalytics.payEquity.ciLow)} – ${fmtPct(r.modelAnalytics.payEquity.ciHigh)}</dd><dt>${L("Ajustement individuel", "Individual adjustment")}</dt><dd>${fmtDual(r.equityAdjustment, r.country)}</dd></dl></section>
+        <section class="analysis-panel"><div class="panel-number">05</div><div><h4>${L("Benchmark pays", "Country benchmark")}</h4><p class="source-scope">${esc(r.comparisons.country.label)} · n=${r.comparisons.country.count}</p></div>${moneyList([[L("Médiane interne", "Internal median"), r.comparisons.country.salaryMedian], [L("Médiane marché", "Market median"), r.comparisons.country.marketMedian]])}</section>
+        <section class="analysis-panel"><div class="panel-number">06</div><div><h4>${L("Benchmark métier", "Job benchmark")}</h4><p class="source-scope">${esc(r.comparisons.job.label)} · n=${r.comparisons.job.count}</p></div>${moneyList([[L("Médiane interne", "Internal median"), r.comparisons.job.salaryMedian], [L("Médiane marché", "Market median"), r.comparisons.job.marketMedian]])}</section>
+      </div>
+      <section class="agent-orchestration"><div class="dashboard-head"><div><span class="eyebrow">${L("Orchestration structurée", "Structured orchestration")}</span><h3>${L("Décision des cinq agents", "Five-agent decision")}</h3></div></div><div class="agent-result-grid">${Object.values(r.agents).map((a) => `<article><div><strong>${agentNames[a.id]}</strong>${badgeFor(a.status === "pass" ? "Aligned" : "Review")}</div><p>${esc(agentSummaryText(a, r))}</p><small>${L("Confiance", "Confidence")} ${fmtPct(a.confidence, 0)}${a.flags.length ? ` · ${esc(a.flags.join(", "))}` : ""}</small></article>`).join("")}</div>${r.orchestration.conflicts.length ? `<div class="conflict-list"><h4>${L("Contradictions détectées et arbitrages", "Detected conflicts and arbitration")}</h4>${r.orchestration.conflicts.map((x) => { const t = conflictText(x); return `<p><strong>${esc(t.explanation)}</strong><br>${esc(t.arbitration)}</p>`; }).join("")}</div>` : `<p class="orchestration-clear">${esc(orchestrationExplanation(r))}</p>`}</section>
+      <div class="narrative">${decisionNarrative(r)}</div>
+      <div class="governance-box"><h4>${L("Contrôles avant approbation", "Controls before approval")}</h4><ul>${r.governance.map((g) => `<li>${esc(governanceText(g))}</li>`).join("")}</ul></div>
+      <div class="advisor-actions"><button class="btn btn-dark" id="exportAdvisor">${L("Exporter l’analyse (CSV)", "Export analysis (CSV)")}</button><button class="btn" id="printAdvisor">${L("Imprimer / PDF", "Print / PDF")}</button><button class="btn" id="advisorCopilot">${L("Approfondir dans le Copilot", "Explore in Copilot")}</button></div>`;
+  }
+
+  const scenarioOptions = REWARD_SCENARIOS.map((s) => `<option value="${s.id}" ${s.id === d.scenario ? "selected" : ""}>${esc(state.locale === "en" ? s.en : s.fr)}</option>`).join("");
+  return `<div class="advisor-hero"><div><span class="eyebrow">MTN Reward Decision Studio</span><h2>${L("Une décision salariale complète,", "A complete reward decision,")}<br>${L("à partir de 4 informations.", "from four data points.")}</h2><p>${L("Analyse cas par cas et en masse, fondée sur les données Reward du pays.", "Individual and batch analysis grounded in country Reward data.")}</p></div><div class="hero-badge"><strong>5</strong><span>${L("agents spécialisés", "specialist agents")}<br>${L("en une recommandation", "one recommendation")}</span></div></div>
+    <div class="advisor-layout"><form id="advisorForm" class="advisor-form"><div class="form-head"><div><span class="eyebrow">${L("Nouveau cas", "New case")}</span><h3>${L("Profil à analyser", "Profile to analyse")}</h3></div><span class="badge mtn">${L("Données minimales", "Minimum data")}</span></div>
+      <div class="context-fields"><label><span>${L("Pays / OpCo", "Country / OpCo")} <em>${L("contexte", "context")}</em></span><select name="country">${opts(countries, d.country)}</select></label><label><span>${L("Scénario Reward", "Reward scenario")} <em>${L("contexte", "context")}</em></span><select name="scenario">${scenarioOptions}</select></label><fieldset class="context-span"><legend>${L("Type de candidat", "Candidate type")} <em>${L("dérivé du scénario", "derived from scenario")}</em></legend><div class="segmented"><label><input type="radio" name="candidateType" value="Internal" ${d.candidateType === "Internal" ? "checked" : ""}><span>${L("Interne", "Internal")}</span></label><label><input type="radio" name="candidateType" value="External" ${d.candidateType === "External" ? "checked" : ""}><span>${L("Externe", "External")}</span></label></div></fieldset></div>
+      <div class="form-divider"><span>${L("4 informations candidat", "4 candidate data points")}</span></div><label><span>1. ${L("Salaire actuel", "Current salary")} <strong>*</strong></span><div class="input-suffix"><input name="salary" type="number" min="1" step="any" inputmode="decimal" required value="${esc(d.salary)}" placeholder="Ex. 850 000"><b>${esc(c.currency)}</b></div><small>${L("Salaire annuel brut en devise locale", "Annual gross base salary in local currency")}</small></label>
+      <div class="form-grid"><label><span>2. ${L("Grade / niveau", "Grade / level")} <strong>*</strong></span><select name="grade" required>${opts(grades, d.grade)}</select><small>${d.scenario === "Promotion" ? L("Grade cible pour une promotion", "Target grade for a promotion") : ""}</small></label><label><span>3. Job family <strong>*</strong></span><select name="family" required>${opts(families, d.family)}</select></label></div>
+      <label><span>4. ${L("Genre", "Gender")} <strong>*</strong></span><select name="gender" required>${opts(["Female", "Male", "Non-binary", "Not disclosed"], d.gender)}</select><small>${L("Utilisé uniquement pour le contrôle d’équité agrégé.", "Used only for aggregate pay-equity control.")}</small></label><button class="btn btn-dark advisor-submit" type="submit"><span>${L("Analyser avec les 5 agents", "Analyse with 5 agents")}</span><b>→</b></button>${r ? `<button class="advisor-reset" type="button" id="resetAdvisor">${L("Effacer et recommencer", "Clear and restart")}</button>` : ""}<p class="privacy-note">${L("Aide à la décision : aucune décision d’emploi ne doit être automatisée sur la base du genre.", "Decision support: no employment decision may be automated on the basis of gender.")}</p></form><div class="advisor-output" aria-live="polite">${result}</div></div>`;
+}
+
+/* ---------- Analyse en masse — 50 à 500+ cas ---------- */
+const batchKey = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
+function batchValue(row, aliases) {
+  const map = Object.fromEntries(Object.entries(row).map(([k, v]) => [batchKey(k), v]));
+  for (const a of aliases) if (map[batchKey(a)] != null && map[batchKey(a)] !== "") return map[batchKey(a)];
+  return null;
+}
+function normalizeScenario(value, candidateType) {
+  const k = batchKey(value);
+  const aliases = {
+    promotion: "Promotion", externalrecruitment: "External Recruitment", recrutementexterne: "External Recruitment", recrutement: "External Recruitment",
+    counteroffer: "Counter-offer", contreoffre: "Counter-offer", marketadjustment: "Market Adjustment", ajustementmarche: "Market Adjustment",
+    equitycorrection: "Equity Correction", correctiondequite: "Equity Correction", meritincrease: "Merit Increase", merit: "Merit Increase",
+  };
+  return aliases[k] || (/external|externe/i.test(String(candidateType || "")) ? "External Recruitment" : "Merit Increase");
+}
+function normalizeBatchInput(row, index) {
+  const countryRaw = batchValue(row, ["Country", "Pays", "OpCo"]);
+  const country = rows("01_Country_Config").map((o) => o.Country).find((c) => batchKey(c) === batchKey(countryRaw));
+  const salaryRaw = batchValue(row, ["Current Salary LCY", "Current Annual Salary", "Salaire actuel", "Salaire actuel LCY", "Salary"]);
+  const salary = Number(String(salaryRaw ?? "").replace(/\s/g, "").replace(",", "."));
+  const candidateType = batchValue(row, ["Candidate Type", "Type candidat", "Internal External"]);
+  const scenario = normalizeScenario(batchValue(row, ["Scenario", "Reward Scenario", "Scénario"]), candidateType);
+  return {
+    id: String(batchValue(row, ["Case ID", "ID", "Case", "Cas"]) || `BATCH-${String(index + 1).padStart(4, "0")}`),
+    country, candidateType: REWARD_SCENARIOS.find((s) => s.id === scenario)?.type || "Internal", scenario, salary,
+    grade: String(batchValue(row, ["Grade", "Grade Level", "Level", "Niveau"]) || "").trim(),
+    family: String(batchValue(row, ["Job Family", "Family", "Famille métier", "Metier"]) || "").trim(),
+    gender: String(batchValue(row, ["Gender", "Genre", "Sex"]) || "Not disclosed").trim(),
+    sourceRow: index + 2,
+  };
+}
+function runBatchAnalysis(rawRows, source = "upload") {
+  const inputs = rawRows.slice(0, 1000).map(normalizeBatchInput);
+  const results = inputs.map((input) => {
+    try {
+      if (!input.country) throw new Error(L("Pays inconnu ou absent", "Unknown or missing country"));
+      if (!input.grade || !input.family) throw new Error(L("Grade ou job family absent", "Missing grade or job family"));
+      const result = analyzeRewardCase(input);
+      return { id: input.id, input, result, error: null, exception: result.orchestration.decision === "exception" };
+    } catch (e) { return { id: input.id, input, result: null, error: e.message, exception: true }; }
+  });
+  state.batch = { source, inputs, results, showAll: false };
+  return results;
+}
+function batchFlat(item) {
+  const r = item.result, i = item.input;
+  if (!r) return { "Case ID": item.id, Country: i.country || "—", Scenario: i.scenario, Status: "ERROR", Exception: "Yes", Error: item.error };
+  return {
+    "Case ID": item.id, Country: i.country, Currency: r.country.currency, Scenario: i.scenario, "Candidate Type": i.candidateType,
+    Grade: i.grade, "Job Family": i.family, Gender: i.gender,
+    "Current Salary LCY": i.salary, "Current Salary USD": r.salaryUSD,
+    "Proposed Salary LCY": r.proposedLCY, "Proposed Salary USD": r.targetUSD, "Increase %": r.increase,
+    "Range Low LCY": r.lowLCY, "Range Low USD": r.lowUSD, "Range High LCY": r.highLCY, "Range High USD": r.highUSD,
+    "Peer Median LCY": r.peerMedian == null ? null : r.peerMedian * r.country.fx, "Peer Median USD": r.peerMedian,
+    "Country Benchmark LCY": r.comparisons.country.marketMedian == null ? null : r.comparisons.country.marketMedian * r.country.fx, "Country Benchmark USD": r.comparisons.country.marketMedian,
+    "Job Benchmark LCY": r.comparisons.job.marketMedian == null ? null : r.comparisons.job.marketMedian * r.country.fx, "Job Benchmark USD": r.comparisons.job.marketMedian,
+    "Market P50 LCY": r.p50 == null ? null : r.p50 * r.country.fx, "Market P50 USD": r.p50,
+    "Retention Risk Score": r.riskScore, "Risk Category": r.riskCategory, "Pay Equity Flag": r.equityFlag || r.roleGenderFlag ? "Review" : "Aligned",
+    Confidence: r.confidence, Exception: item.exception ? "Yes" : "No", "Review Agents": r.orchestration.review_agents.join(", "),
+    "Conflict Count": r.orchestration.conflicts.length, Governance: r.governance.join(" | "), Error: "",
+  };
+}
+function demoBatchRows(n = 50) {
+  const scenarios = REWARD_SCENARIOS.map((s) => s.id);
+  return rows("02_Employee_Master").slice(0, n).map((o, i) => ({
+    "Case ID": `DEMO-${String(i + 1).padStart(3, "0")}`, Country: o.Country, Scenario: scenarios[i % scenarios.length],
+    "Current Salary LCY": o["Current Base Salary LCY"], Grade: o["Grade/Level"], "Job Family": o["Job Family"], Gender: o.Gender,
+  }));
+}
+function batchBars(data, key) {
+  const groups = {};
+  data.forEach((x) => { const k = x.input[key] || "n/a"; groups[k] = groups[k] || { total: 0, exceptions: 0 }; groups[k].total++; if (x.exception) groups[k].exceptions++; });
+  const max = Math.max(...Object.values(groups).map((x) => x.total), 1);
+  return Object.entries(groups).sort((a, b) => b[1].total - a[1].total).map(([k, v]) => `<div class="batch-bar"><span>${esc(key === "scenario" ? scenarioLabel(k) : k)}</span><div><i style="width:${v.total / max * 100}%"></i><b style="width:${v.exceptions / max * 100}%"></b></div><strong>${v.exceptions}/${v.total}</strong></div>`).join("");
+}
+function viewBatch() {
+  const all = state.batch.results;
+  if (!all.length) return `<div class="batch-hero"><div><span class="eyebrow">${L("ANALYSE EN MASSE", "BULK ANALYSIS")}</span><h2>${L("500 décisions. Seulement les exceptions à revoir.", "500 decisions. Only exceptions to review.")}</h2><p>${L("Importez un fichier Excel ou CSV. Les cinq agents analysent chaque ligne, l’orchestrateur arbitre et la file Reward ne conserve que les dossiers nécessitant une décision humaine.", "Import an Excel or CSV file. Five agents analyse every row, the orchestrator resolves conflicts, and Reward sees only cases requiring human judgement.")}</p></div><div class="batch-upload-card"><input type="file" id="batchUpload" accept=".xlsx,.xls,.csv" hidden><label class="btn btn-dark" for="batchUpload">${L("Charger Excel / CSV", "Upload Excel / CSV")}</label><button class="btn" id="batchTemplate">${L("Télécharger le modèle", "Download template")}</button><button class="btn" id="batchDemo">${L("Tester avec 50 cas", "Try 50 demo cases")}</button><small>${L("Colonnes : Case ID, Country, Scenario, Current Salary LCY, Grade, Job Family, Gender. Maximum 1 000 lignes.", "Columns: Case ID, Country, Scenario, Current Salary LCY, Grade, Job Family, Gender. Maximum 1,000 rows.")}</small></div></div>`;
+
+  const valid = all.filter((x) => x.result), exceptions = all.filter((x) => x.exception), visible = state.batch.showAll ? all : exceptions;
+  const monitoring = modelAnalytics();
+  const avgInc = avg(valid.map((x) => x.result.increase)), totalCostUSD = valid.reduce((s, x) => s + Math.max(0, x.result.targetUSD - x.result.salaryUSD), 0);
+  const highRisk = valid.filter((x) => x.result.riskCategory === "High").length, equity = valid.filter((x) => x.result.equityFlag || x.result.roleGenderFlag).length;
+  const byCountry = {};
+  valid.forEach((x) => { const k = x.input.country, r = x.result; byCountry[k] = byCountry[k] || { currency: r.country.currency, fx: r.country.fx, costUSD: 0, n: 0 }; byCountry[k].costUSD += Math.max(0, r.targetUSD - r.salaryUSD); byCountry[k].n++; });
+  const countryRows = Object.entries(byCountry).sort((a, b) => b[1].costUSD - a[1].costUSD).map(([country, v]) => `<tr><td>${esc(country)}</td><td class="num">${v.n}</td><td class="num">${fmtMoney(v.costUSD * v.fx, v.currency)}</td><td class="num">${fmtUSD(v.costUSD)}</td></tr>`).join("");
+  const tableRows = visible.map((x, idx) => {
+    const r = x.result;
+    return `<tr><td><button class="link-btn" data-batch-open="${all.indexOf(x)}">${esc(x.id)}</button></td><td>${esc(x.input.country || "—")}</td><td>${esc(scenarioLabel(x.input.scenario))}</td><td>${esc(x.input.grade)}</td><td>${esc(x.input.family)}</td><td class="num">${r ? fmtMoney(x.input.salary, r.country.currency) : "—"}<small>${r ? fmtUSD(r.salaryUSD) : ""}</small></td><td class="num">${r ? fmtMoney(r.proposedLCY, r.country.currency) : "—"}<small>${r ? fmtUSD(r.targetUSD) : ""}</small></td><td class="num">${r ? fmtPct(r.increase) : "—"}</td><td>${r ? badgeFor(r.riskCategory) : badgeFor("Error")}</td><td>${r ? badgeFor(x.exception ? "Review" : "Aligned") : badgeFor("Error")}</td><td>${esc(x.error || (r.orchestration.review_agents.join(", ") || L("Aucune exception", "No exception")))}</td></tr>`;
+  }).join("");
+  return `<div class="section-title"><h2>${L("Analyse en masse & file d’exceptions", "Bulk analysis & exception queue")}</h2><span class="tag">${esc(state.batch.source || "")}</span></div><p class="section-sub">${L("Chaque montant est affiché en monnaie locale et en USD. Les totaux multi-pays sont consolidés en USD.", "Each amount is shown in local currency and USD. Cross-country totals are consolidated in USD.")}</p>
+    <div class="batch-toolbar"><input type="file" id="batchUpload" accept=".xlsx,.xls,.csv" hidden><label class="btn btn-dark" for="batchUpload">${L("Charger un autre fichier", "Upload another file")}</label><button class="btn" id="batchTemplate">${L("Modèle", "Template")}</button><button class="btn" id="batchExport">${L("Exporter tous les résultats", "Export all results")}</button><button class="btn" id="printBatch">${L("Imprimer le dashboard", "Print dashboard")}</button></div>
+    ${monitoring.cohortCoverage < .7 ? `<div class="decision-caveat batch-quality"><strong>${L("Qualité des cohortes à surveiller", "Cohort quality requires attention")}</strong> — ${L(`seulement ${fmtPct(monitoring.cohortCoverage, 0)} des salariés disposent d'une cohorte exacte d'au moins ${CONFIG.minCohort} personnes. Les proxys restent visibles et les dossiers concernés sont orientés vers la revue humaine.`, `only ${fmtPct(monitoring.cohortCoverage, 0)} of employees have an exact cohort of at least ${CONFIG.minCohort} people. Proxy cohorts remain visible and affected cases are routed to human review.`)}</div>` : ""}
+    <div class="kpi-grid batch-kpis"><div class="kpi"><div class="label">${L("Cas analysés", "Cases analysed")}</div><div class="value">${all.length}</div><div class="hint">${valid.length} ${L("valides", "valid")}</div></div><div class="kpi alert"><div class="label">${L("Exceptions Reward", "Reward exceptions")}</div><div class="value">${exceptions.length}</div><div class="hint">${fmtPct(exceptions.length / all.length, 0)}</div></div><div class="kpi"><div class="label">Auto-clear</div><div class="value">${all.length - exceptions.length}</div></div><div class="kpi"><div class="label">${L("Augmentation moyenne", "Average increase")}</div><div class="value">${fmtPct(avgInc)}</div></div><div class="kpi"><div class="label">${L("Coût incrémental global", "Global incremental cost")}</div><div class="value">${fmtUSD(totalCostUSD)}</div></div><div class="kpi warn"><div class="label">${L("Risque élevé / Equity", "High risk / Equity")}</div><div class="value">${highRisk} / ${equity}</div></div></div>
+    <div class="cols-2"><div class="card"><h3><span class="accent">${L("Exceptions par scénario", "Exceptions by scenario")}</span></h3>${batchBars(all, "scenario")}</div><div class="card"><h3><span class="accent">${L("Exceptions par pays", "Exceptions by country")}</span></h3>${batchBars(all, "country")}</div></div>
+    <div class="cols-2"><div class="card"><h3><span class="accent">${L("Exceptions par métier", "Exceptions by job family")}</span></h3>${batchBars(all, "family")}</div><div class="card"><h3><span class="accent">${L("Coût par pays : local + USD", "Cost by country: local + USD")}</span></h3><div class="table-wrap"><table class="data"><thead><tr><th>${L("Pays", "Country")}</th><th>${L("Cas", "Cases")}</th><th>${L("Coût local", "Local cost")}</th><th>USD</th></tr></thead><tbody>${countryRows}</tbody></table></div></div></div>
+    <div class="card batch-queue"><div class="dashboard-head"><div><span class="eyebrow">${L("FILE REWARD", "REWARD QUEUE")}</span><h3>${state.batch.showAll ? L("Tous les dossiers", "All cases") : L("Exceptions uniquement", "Exceptions only")}</h3></div><button class="btn btn-small" id="batchToggle">${state.batch.showAll ? L("Voir seulement les exceptions", "Show exceptions only") : L("Voir tous les cas", "Show all cases")}</button></div><div class="table-wrap"><table class="data"><thead><tr><th>ID</th><th>${L("Pays", "Country")}</th><th>${L("Scénario", "Scenario")}</th><th>Grade</th><th>Job family</th><th>${L("Salaire actuel", "Current salary")}</th><th>${L("Proposition", "Proposal")}</th><th>%</th><th>${L("Risque", "Risk")}</th><th>${L("Décision", "Decision")}</th><th>${L("Motif", "Reason")}</th></tr></thead><tbody>${tableRows || `<tr><td colspan="11">${L("Aucune exception : tous les dossiers peuvent suivre la délégation standard.", "No exceptions: all cases can follow standard delegation.")}</td></tr>`}</tbody></table></div></div>`;
+}
+
+function viewModelGovernance() {
+  const m = modelAnalytics(), p = m.payEquity, rc = m.retentionCalibration;
+  const driftBadge = (s) => badgeFor(s === "stable" ? "Aligned" : s === "watch" ? "Monitor" : s === "high" ? "High" : "Unavailable");
+  const riskRows = Object.entries(m.genderRisk).map(([g, v]) => `<tr><td>${esc(g)}</td><td class="num">${v.n}</td><td class="num">${v.average == null ? "—" : v.average.toFixed(1)}</td></tr>`).join("");
+  return `<div class="section-title"><h2>${L("Gouvernance des moteurs analytiques", "Analytical model governance")}</h2><span class="tag">MODEL CONTROL</span></div><p class="section-sub">${L("Contrôles statistiques, minimums de cohorte, calibration, dérive et biais. Les données synthétiques servent uniquement à tester l’architecture.", "Statistical controls, minimum cohorts, calibration, drift and bias. Synthetic data is used only to test the architecture.")}</p>
+    <div class="kpi-grid"><div class="kpi"><div class="label">${L("Minimum cohorte", "Minimum cohort")}</div><div class="value">${CONFIG.minCohort}</div><div class="hint">country + grade + job family</div></div><div class="kpi ${m.cohortCoverage < .7 ? "warn" : ""}"><div class="label">${L("Couverture cohortes", "Cohort coverage")}</div><div class="value">${fmtPct(m.cohortCoverage, 0)}</div><div class="hint">${m.covered}/${m.total}</div></div><div class="kpi"><div class="label">Salary PSI</div><div class="value">${m.salaryPsi == null ? "—" : m.salaryPsi.toFixed(3)}</div><div class="hint">${driftBadge(m.salaryDrift)}</div></div><div class="kpi"><div class="label">Retention PSI</div><div class="value">${m.riskPsi == null ? "—" : m.riskPsi.toFixed(3)}</div><div class="hint">${driftBadge(m.riskDrift)}</div></div></div>
+    <div class="cols-2"><div class="model-card"><div class="model-card-head"><div><span class="eyebrow">PAY EQUITY</span><h3>${L("Régression multivariée contrôlée", "Controlled multivariate regression")}</h3></div>${badgeFor(p.status === "validated_sample" ? "Aligned" : "Review")}</div><p>${L("Le logarithme du salaire est contrôlé par grade, job family, pays, ancienneté et performance. Le coefficient genre est un signal d’audit, jamais une règle de décision individuelle.", "Log salary is controlled for grade, job family, country, tenure and performance. The gender coefficient is an audit signal, never an individual decision rule.")}</p><div class="model-metrics"><div><span>${L("Écart brut", "Raw gap")}</span><strong>${fmtPct(p.rawGap)}</strong></div><div><span>${L("Écart contrôlé", "Controlled gap")}</span><strong>${fmtPct(p.controlledGap)}</strong></div><div><span>IC 95%</span><strong>${fmtPct(p.ciLow)} – ${fmtPct(p.ciHigh)}</strong></div><div><span>R²</span><strong>${fmtPct(p.r2, 0)}</strong></div><div><span>n</span><strong>${p.n}</strong></div><div><span>${L("Variables", "Predictors")}</span><strong>${p.predictors}</strong></div></div><p class="model-note">Female n=${p.femaleN} · Male n=${p.maleN} · ${L("Contrôles", "Controls")}: ${(p.controls || []).join(", ")}</p></div>
+      <div class="model-card"><div class="model-card-head"><div><span class="eyebrow">RETENTION</span><h3>${L("Calibration sur départs historiques", "Historical-exit calibration")}</h3></div>${badgeFor(rc.status === "calibrated" ? "Aligned" : "Review")}</div>${rc.status === "calibrated" ? `<p>${L("Le score est comparé aux départs observés et contrôlé par bandes de risque.", "Scores are compared with observed exits and checked by risk band.")}</p><div class="model-metrics"><div><span>n</span><strong>${rc.n}</strong></div><div><span>${L("Départs", "Exits")}</span><strong>${rc.positives}</strong></div><div><span>Brier score</span><strong>${rc.brier.toFixed(3)}</strong></div></div>` : `<div class="model-blocker"><strong>${L("Calibration non revendiquée", "Calibration not claimed")}</strong><p>${L("Le fichier actuel ne contient pas l’issue réelle de départ. Ajoutez la colonne", "The current file has no observed exit outcome. Add the column")} <code>${esc(rc.requiredField || "Left Within 12M (0/1)")}</code>. ${L("Tant qu’elle manque, le score reste un indicateur heuristique et chaque résultat l’indique.", "Until it is supplied, the score remains heuristic and every result says so.")}</p></div>`}<p class="model-note">${L("Statut", "Status")}: ${esc(rc.status)} · n=${rc.n}</p></div></div>
+    <div class="cols-2"><div class="model-card"><div class="model-card-head"><div><span class="eyebrow">DRIFT</span><h3>${L("Contrôle de dérive", "Drift monitoring")}</h3></div></div><p>${L("Le Population Stability Index compare les salaires et scores chargés au baseline de la session. Seuils configurés : surveillance", "Population Stability Index compares loaded salary and risk distributions with the session baseline. Configured thresholds: watch")} ${CONFIG.driftWarn} · high ${CONFIG.driftHigh}.</p><dl class="result-list"><dt>Salary distribution</dt><dd>${m.salaryPsi == null ? "—" : m.salaryPsi.toFixed(3)} ${driftBadge(m.salaryDrift)}</dd><dt>Retention distribution</dt><dd>${m.riskPsi == null ? "—" : m.riskPsi.toFixed(3)} ${driftBadge(m.riskDrift)}</dd></dl></div><div class="model-card"><div class="model-card-head"><div><span class="eyebrow">BIAS</span><h3>${L("Contrôle de biais du score", "Score bias monitoring")}</h3></div></div><p>${L("Comparaison descriptive du score moyen par genre. Tout écart doit être investigué ; il ne prouve pas un biais causal.", "Descriptive comparison of average risk score by gender. Any gap requires investigation; it does not prove causal bias.")}</p><div class="table-wrap"><table class="data"><thead><tr><th>${L("Genre", "Gender")}</th><th>n</th><th>${L("Score moyen", "Average score")}</th></tr></thead><tbody>${riskRows}</tbody></table></div></div></div>`;
+}
 
 /* ---------- 1. Exec Dashboard (reporting amélioré) ---------- */
 function viewExec() {
@@ -590,8 +1311,8 @@ function viewExec() {
   }
 
   return `
-    <div class="section-title"><h2>Executive Dashboard</h2><span class="tag">MTN Group · Salary Offer Recap</span></div>
-    <p class="section-sub">Reporting exécutif — syntèse des cas d'offre, analyses et exports (données synthétiques, chargées depuis Excel).</p>
+    <div class="section-title"><h2>${L("Dashboard exécutif", "Executive Dashboard")}</h2><span class="tag">MTN Group · Salary Offer Recap</span></div>
+    <p class="section-sub">${L("Synthèse des cas d’offre, analyses et exports — données synthétiques chargées depuis Excel.", "Offer-case summary, analytics and exports — synthetic data loaded from Excel.")}</p>
     <div class="kpi-grid">${kpis.map((k) => `
       <div class="kpi ${k.cls || ""}"><div class="label">${esc(k.label)}</div><div class="value">${k.value}</div><div class="hint">${esc(k.hint)}</div></div>`).join("")}
     </div>
@@ -666,8 +1387,8 @@ function viewDecision() {
   const kv = (pairs) => `<dl class="kv">${pairs.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("")}</dl>`;
 
   return `
-    <div class="section-title"><h2>Offer Decision Card</h2><span class="tag">Fiche décisionnelle</span></div>
-    <p class="section-sub">Sélectionnez un cas — la fiche se met à jour automatiquement. Export CSV ou impression PDF disponibles.</p>
+    <div class="section-title"><h2>Offer Decision Card</h2><span class="tag">${L("Fiche décisionnelle", "Decision record")}</span></div>
+    <p class="section-sub">${L("Sélectionnez un cas : la fiche se met à jour automatiquement. Export CSV ou impression PDF disponibles.", "Select a case: the record updates automatically. CSV export and PDF printing are available.")}</p>
     <div class="decision-head">
       <label for="caseSelect"><strong>Cas :</strong></label>
       <select id="caseSelect">${master.map((m) => `<option value="${esc(m["Case ID"])}" ${m["Case ID"] === state.caseId ? "selected" : ""}>${esc(m["Case ID"])} — ${esc(m["Employee Name"])} (${esc(m.Country)})</option>`).join("")}</select>
@@ -732,8 +1453,8 @@ function viewProposal() {
   const filtered = sortObjects(applyFilters(objects, "proposal", ["Case ID", "Employee ID", "Reason", "Country"]), "proposal");
 
   return `
-    <div class="section-title"><h2>Agent 1 — Salary Proposal</h2><span class="tag">${filtered.length} / ${objects.length} cas</span></div>
-    <p class="section-sub">Analyse automatique des demandes : promotions, contre-offres, rétention, ajustements marché. Cliquez un en-tête pour trier, double-clic sur une cellule pour modifier.</p>
+    <div class="section-title"><h2>Agent 1 — Salary Proposal</h2><span class="tag">${filtered.length} / ${objects.length} ${L("cas", "cases")}</span></div>
+    <p class="section-sub">${L("Promotions, contre-offres, rétention et ajustements marché. Cliquez un en-tête pour trier ; double-cliquez une cellule pour la modifier.", "Promotions, counter-offers, retention and market adjustments. Click a header to sort; double-click a cell to edit it.")}</p>
     ${filterBar("proposal", { countries, exportFn: "proposal" })}
     ${dataTable(filtered, PROPOSAL_COLS, { tab: "proposal", editable: true, rowKey: "Case ID", sheetName: "03_Salary_Proposal_Agent" })}`;
 }
@@ -770,7 +1491,7 @@ function viewBenchmark() {
 
   return `
     <div class="section-title"><h2>Agent 2 — Salary Benchmarking</h2><span class="tag">${filtered.length} / ${objects.length} benchmarks</span></div>
-    <p class="section-sub">Benchmark marché (P25/P50/P75) vs salaires internes, ajusté pour pays, inflation, rareté des compétences et taux de change.</p>
+    <p class="section-sub">${L("P25/P50/P75 comparés aux salaires internes, avec pays, inflation, rareté et taux de change.", "P25/P50/P75 compared with internal salaries, including country, inflation, scarcity and FX.")}</p>
     ${filterBar("benchmark", { countries, families, exportFn: "benchmark" })}
     ${dataTable(filtered, BENCH_COLS, { tab: "benchmark", editable: true, rowKey: "Benchmark ID", sheetName: "04_Salary_Benchmarking_Agent" })}`;
 }
@@ -810,7 +1531,7 @@ function viewPlanning() {
 
   return `
     <div class="section-title"><h2>Agent 3 — Salary Increase Planning</h2><span class="tag">Cycle MERIT2026</span></div>
-    <p class="section-sub">Allocation automatique du budget merit : performance, compa-ratio, équité et risque de rétention. Seuil compa configurable : <strong>${fmtPct(CONFIG.targetCompa, 0)}</strong>.</p>
+    <p class="section-sub">${L("Allocation du budget merit selon performance, compa-ratio, équité et rétention.", "Merit-budget allocation based on performance, compa-ratio, equity and retention.")} ${L("Seuil compa", "Compa threshold")}: <strong>${fmtPct(CONFIG.targetCompa, 0)}</strong>.</p>
     <div class="kpi-grid">
       <div class="kpi"><div class="label">Pool budget (filtré)</div><div class="value">${fmtUSD(totalPool)}</div></div>
       <div class="kpi"><div class="label">Coût incréments</div><div class="value">${fmtUSD(totalCost)}</div></div>
@@ -849,8 +1570,8 @@ function viewEquity() {
   const flagged = objects.filter((o) => Math.abs(num(o["Gender Peer Gap"]) || 0) > CONFIG.equityGap).length;
 
   return `
-    <div class="section-title"><h2>Agent 4 — Pay Equity &amp; Fair Pay</h2><span class="tag">${flagged} écarts &gt; ${fmtPct(CONFIG.equityGap, 0)}</span></div>
-    <p class="section-sub">Détection des écarts genre / nationalité / expat-local, compression salariale et inéquités internes. Seuil configurable : <strong>${fmtPct(CONFIG.equityGap, 0)}</strong>.</p>
+    <div class="section-title"><h2>Agent 4 — Pay Equity &amp; Fair Pay</h2><span class="tag">${flagged} ${L("écarts", "gaps")} &gt; ${fmtPct(CONFIG.equityGap, 0)}</span></div>
+    <p class="section-sub">${L("Détection des écarts, compression salariale et inéquités internes. Complétée par la régression contrôlée dans Gouvernance modèles.", "Gap, pay-compression and internal-equity detection. Complemented by controlled regression in Model Governance.")} <strong>${fmtPct(CONFIG.equityGap, 0)}</strong>.</p>
     ${filterBar("equity", { countries, exportFn: "equity" })}
     ${dataTable(filtered, EQUITY_COLS, { tab: "equity", editable: true, rowKey: "Equity Review ID", sheetName: "06_Pay_Equity_Agent" })}`;
 }
@@ -1094,6 +1815,35 @@ function copilotNLP(q) {
   const master = rows("Offer Recap Master");
 
   let body = "";
+  const ql = q.toLowerCase();
+  const active = state.decisionResult;
+  if (state.batch.results.length && /(?:batch|masse|exceptions?|queue|file reward|500 cas|bulk)/i.test(ql) && /(?:batch|masse|queue|file reward|500 cas|bulk)/i.test(ql)) {
+    const all = state.batch.results, exceptions = all.filter((x) => x.exception), valid = all.filter((x) => x.result);
+    const topCountries = {};
+    exceptions.forEach((x) => { const k = x.input.country || "n/a"; topCountries[k] = (topCountries[k] || 0) + 1; });
+    body = `<strong>${L("Analyse en masse", "Bulk analysis")}</strong> : ${all.length} ${L("cas", "cases")}, ${exceptions.length} exceptions (${fmtPct(exceptions.length / all.length, 0)}), ${all.length - exceptions.length} auto-clear.<br>
+      ${L("Augmentation moyenne", "Average increase")}: ${fmtPct(avg(valid.map((x) => x.result.increase)))}. ${L("Pays les plus exposés", "Most exposed countries")}: ${Object.entries(topCountries).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k, v]) => `${esc(k)} (${v})`).join(" · ") || "—"}.<br>
+      ${L("Ouvrez Analyse en masse pour la file détaillée et les exports.", "Open Bulk Analysis for the detailed queue and exports.")}<div class="agent-meta">${L("Contexte batch actif", "Active batch context")}: ${esc(state.batch.source || "")}</div>`;
+    return chips + body;
+  }
+  if (active && /(?:ce cas|this case|pourquoi|why|exception|recommandation courante|current recommendation|benchmark pays|country benchmark|benchmark m[eé]tier|job benchmark|arbitrage)/i.test(ql)) {
+    const conflicts = active.orchestration.conflicts.map((x) => { const t = conflictText(x); return `<li><strong>${esc(t.explanation)}</strong> ${esc(t.arbitration)}</li>`; }).join("");
+    body = `<strong>${L("Analyse du cas courant", "Current-case analysis")}</strong> — ${esc(scenarioLabel(active.input.scenario))}, ${esc(active.input.country)}, ${esc(active.input.grade)} / ${esc(active.input.family)}.<br>
+      ${L("Salaire", "Salary")}: ${fmtMoney(active.input.salary, active.country.currency)} (${fmtUSD(active.salaryUSD)} USD) → <strong>${fmtMoney(active.proposedLCY, active.country.currency)} (${fmtUSD(active.targetUSD)} USD)</strong>, +${fmtPct(active.increase)}.<br>
+      ${L("Benchmark pays", "Country benchmark")}: ${fmtDual(active.comparisons.country.marketMedian, active.country)} · ${L("benchmark métier", "job benchmark")}: ${fmtDual(active.comparisons.job.marketMedian, active.country)} · P50: ${fmtDual(active.p50, active.country)}.<br>
+      ${L("Décision orchestrateur", "Orchestrator decision")}: ${badgeFor(active.orchestration.decision === "auto_clear" ? "Aligned" : "Review")} ${esc(orchestrationExplanation(active))}
+      ${conflicts ? `<ul>${conflicts}</ul>` : ""}<div class="agent-meta">${L("Réponse fondée sur le cas actif et les sorties structurées des cinq agents.", "Answer grounded in the active case and the five agents' structured outputs.")}</div>`;
+    return chips + body;
+  }
+  if (state.batch.results.length && /(?:batch|masse|exceptions?|queue|file reward|500 cas|bulk)/i.test(ql)) {
+    const all = state.batch.results, exceptions = all.filter((x) => x.exception), valid = all.filter((x) => x.result);
+    const topCountries = {};
+    exceptions.forEach((x) => { const k = x.input.country || "n/a"; topCountries[k] = (topCountries[k] || 0) + 1; });
+    body = `<strong>${L("Analyse en masse", "Bulk analysis")}</strong> : ${all.length} ${L("cas", "cases")}, ${exceptions.length} exceptions (${fmtPct(exceptions.length / all.length, 0)}), ${all.length - exceptions.length} auto-clear.<br>
+      ${L("Augmentation moyenne", "Average increase")}: ${fmtPct(avg(valid.map((x) => x.result.increase)))}. ${L("Pays les plus exposés", "Most exposed countries")}: ${Object.entries(topCountries).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k, v]) => `${esc(k)} (${v})`).join(" · ") || "—"}.<br>
+      ${L("Ouvrez Analyse en masse pour la file détaillée et les exports.", "Open Bulk Analysis for the detailed queue and exports.")}<div class="agent-meta">${L("Contexte batch actif", "Active batch context")}: ${esc(state.batch.source || "")}</div>`;
+    return chips + body;
+  }
 
   switch (ent.intent) {
     case "person": {
@@ -1212,20 +1962,23 @@ function viewCopilot() {
     ? state.chat.map((m) => m.role === "user"
         ? `<div class="msg msg-user"><div class="msg-who">Vous</div><div class="msg-body">${esc(m.text)}</div></div>`
         : `<div class="msg msg-bot"><div class="msg-who">Copilot</div><div class="msg-body">${m.html}</div></div>`).join("")
-    : `<div class="chat-empty">Posez une question — le Copilot garde le fil de la conversation, vous pouvez donc enchaîner (« et au Ghana ? », « détaille le premier »). Les exemples du dataset Q&amp;A sont plus bas.</div>`;
+    : `<div class="chat-empty">${L("Posez une question : le Copilot connaît le cas actif, les analyses batch et les sorties des cinq agents. Vous pouvez enchaîner : « pourquoi ce cas est une exception ? », « compare-le au Ghana », « détaille le benchmark métier ».", "Ask a question: the Copilot knows the active case, batch analysis and all five agent outputs. You can follow up with: ‘why is this case an exception?’, ‘compare it with Ghana’, or ‘detail the job benchmark’. ")}</div>`;
+
+  const contextRibbon = `<div class="copilot-context"><strong>${L("Contexte connecté", "Connected context")}</strong>${state.decisionResult ? `<span>${L("Cas actif", "Active case")}: ${esc(state.decisionResult.input.country)} · ${esc(state.decisionResult.input.family)} · ${fmtMoney(state.decisionResult.proposedLCY, state.decisionResult.country.currency)} / ${fmtUSD(state.decisionResult.targetUSD)}</span>` : ""}${state.batch.results.length ? `<span>Batch: ${state.batch.results.length} · ${state.batch.results.filter((x) => x.exception).length} exceptions</span>` : ""}<span>${L("Gouvernance modèles incluse", "Model governance included")}</span></div>`;
 
   return `
-    <div class="section-title"><h2>Agent 6 — Reward Business Partner Copilot</h2><span class="tag">${state.agent.useAI ? "OpenAI · " + esc(state.agent.model) : "Mode local"}</span></div>
-    <p class="section-sub">Agent conversationnel connecté à OpenAI (clé gérée côté serveur Vercel) avec contexte Reward MTN. Sans clé/API, bascule automatique sur le moteur local. Paramètres ajustables ci-dessous.</p>
+    <div class="section-title"><h2>Reward Business Partner Copilot</h2><span class="tag">${state.agent.useAI ? "OpenAI · " + esc(state.agent.model) : L("Mode local", "Local mode")}</span></div>
+    <p class="section-sub">${L("Chatbot contextuel : cas courant, batch, exceptions, benchmarks pays/métier, agents et gouvernance modèles. Sans API, bascule automatique sur le moteur local.", "Context-aware chatbot: active case, batch, exceptions, country/job benchmarks, agents and model governance. It automatically falls back to the local engine without the API.")}</p>
+    ${contextRibbon}
     <div class="chat-head">
-      <span class="chat-count">${state.chat.length ? Math.ceil(state.chat.length / 2) + " échange(s)" : "Nouvelle conversation"}</span>
-      <button class="btn btn-small" id="resetChat" ${state.chat.length ? "" : "disabled"}>Effacer la conversation</button>
+      <span class="chat-count">${state.chat.length ? Math.ceil(state.chat.length / 2) + " " + L("échange(s)", "exchange(s)") : L("Nouvelle conversation", "New conversation")}</span>
+      <button class="btn btn-small" id="resetChat" ${state.chat.length ? "" : "disabled"}>${L("Effacer la conversation", "Clear conversation")}</button>
     </div>
     <div class="chat-thread" id="chatThread">${thread}</div>
     <div class="copilot-ask">
-      <input id="copilotInput" type="text" placeholder="Ex. : Quel budget pour amener tous les employés à 90% de compa-ratio ?">
-      <button class="btn btn-dark" id="copilotBtn">Envoyer</button>
-      <button class="btn" id="agentSettingsBtn" title="Paramètres de l'agent">Paramètres</button>
+      <input id="copilotInput" type="text" placeholder="${L("Ex. : Pourquoi le cas courant est-il une exception ?", "E.g. Why is the current case an exception?")}">
+      <button class="btn btn-dark" id="copilotBtn">${L("Envoyer", "Send")}</button>
+      <button class="btn" id="agentSettingsBtn" title="${L("Paramètres de l’agent", "Agent settings")}">${L("Paramètres", "Settings")}</button>
     </div>
     <div class="agent-settings" id="agentSettings" style="display:none">
       <div class="config-panel">
@@ -1412,6 +2165,12 @@ function viewConfig() {
           <input type="number" step="1" min="0" max="100" data-cfg="retentionHigh" value="${CONFIG.retentionHigh}">
           <label>Score rétention — seuil Medium</label>
           <input type="number" step="1" min="0" max="100" data-cfg="retentionMedium" value="${CONFIG.retentionMedium}">
+          <label>Minimum d'effectif par cohorte</label>
+          <input type="number" step="1" min="2" max="50" data-cfg="minCohort" value="${CONFIG.minCohort}">
+          <label>PSI — seuil surveillance dérive</label>
+          <input type="number" step="0.01" min="0" max="1" data-cfg="driftWarn" value="${CONFIG.driftWarn}">
+          <label>PSI — seuil dérive élevée</label>
+          <input type="number" step="0.01" min="0" max="2" data-cfg="driftHigh" value="${CONFIG.driftHigh}">
           <div class="config-actions">
             <button class="btn btn-dark" id="saveConfig">Enregistrer</button>
             <button class="btn" id="resetConfig">Réinitialiser</button>
@@ -1506,9 +2265,12 @@ function currentFiltered(tab) {
    NAVIGATION & RENDU
    ================================================================== */
 const TABS = [
-  { id: "exec", label: "Exec Dashboard", view: viewExec },
-  { id: "decision", label: "Decision Card", view: viewDecision },
-  { id: "person", label: "Fiche Personne", view: viewPerson },
+  { id: "advisor", label: "Nouvelle décision", labelEn: "New Salary Decision", view: viewAdvisor },
+  { id: "batch", label: "Analyse en masse", labelEn: "Bulk Analysis", view: viewBatch },
+  { id: "model", label: "Gouvernance modèles", labelEn: "Model Governance", view: viewModelGovernance },
+  { id: "exec", label: "Dashboard exécutif", labelEn: "Executive Dashboard", view: viewExec },
+  { id: "decision", label: "Fiche décision", labelEn: "Decision Card", view: viewDecision },
+  { id: "person", label: "Fiche Personne", labelEn: "Person Profile", view: viewPerson },
   { id: "proposal", label: "Salary Proposal", view: viewProposal },
   { id: "benchmark", label: "Benchmarking", view: viewBenchmark },
   { id: "planning", label: "Increase Planning", view: viewPlanning },
@@ -1516,17 +2278,18 @@ const TABS = [
   { id: "retention", label: "Retention Risk", view: viewRetention },
   { id: "copilot", label: "Reward Copilot", view: viewCopilot },
   { id: "employees", label: "Employee Master", view: viewEmployees },
-  { id: "config", label: "Configuration", view: viewConfig },
+  { id: "config", label: "Configuration", labelEn: "Settings", view: viewConfig },
   { id: "dict", label: "Data Dictionary", view: viewDict },
-  { id: "sources", label: "Sources", view: viewSources },
+  { id: "sources", label: "Sources", labelEn: "Sources", view: viewSources },
 ];
 
 function renderNav() {
   document.getElementById("mainNav").innerHTML = TABS.map((t) =>
-    `<button data-tab="${t.id}" class="${t.id === state.tab ? "active" : ""}">${esc(t.label)}</button>`).join("");
+    `<button data-tab="${t.id}" class="${t.id === state.tab ? "active" : ""}">${esc(state.locale === "en" ? (t.labelEn || t.label) : t.label)}</button>`).join("");
 }
 
 function render() {
+  if (document.documentElement) document.documentElement.lang = state.locale;
   renderNav();
   const tab = TABS.find((t) => t.id === state.tab) || TABS[0];
   const view = document.getElementById("view");
@@ -1538,14 +2301,131 @@ function render() {
   }
   attachHandlers(tab.id);
   document.getElementById("dataSource").textContent = (DATA.sources || []).join(" + ");
-  document.getElementById("generatedAt").textContent = DATA.generatedAt ? `Données générées le ${DATA.generatedAt}` : "";
+  document.getElementById("generatedAt").textContent = DATA.generatedAt ? `${L("Données générées le", "Data generated on")} ${DATA.generatedAt}` : "";
+  const langBtn = document.getElementById("langToggle");
+  if (langBtn) {
+    langBtn.textContent = state.locale === "fr" ? "EN" : "FR";
+    if (langBtn.setAttribute) langBtn.setAttribute("aria-label", state.locale === "fr" ? "Switch language to English — EN" : "Changer la langue vers le français — FR");
+  }
+  const uploadLabel = document.getElementById("xlsxUploadLabel");
+  if (uploadLabel) uploadLabel.textContent = L("Charger un Excel", "Upload Excel");
+  const footer = document.querySelector ? document.querySelector(".footer p") : null;
+  if (footer) footer.innerHTML = L("<strong>Note de gouvernance :</strong> toutes les données sont synthétiques (entraînement / évaluation). Aucune donnée réelle d'employé MTN. Données chargées depuis Excel ou import direct dans le navigateur.", "<strong>Governance note:</strong> all data is synthetic (training / evaluation). No real MTN employee data. Data is loaded from Excel or imported directly in the browser.");
 }
 
 function attachHandlers(tabId) {
+  const languageToggle = document.getElementById("langToggle");
+  if (languageToggle) languageToggle.onclick = () => {
+    state.locale = state.locale === "fr" ? "en" : "fr";
+    try { localStorage.setItem("mtnRewardLocale", state.locale); } catch (_) {}
+    render();
+  };
   document.querySelectorAll("#mainNav button").forEach((b) =>
     b.addEventListener("click", () => { state.tab = b.dataset.tab; render(); }));
 
   const view = document.getElementById("view");
+
+  // Assistant de décision : un seul formulaire orchestre les cinq analyses.
+  const advisorForm = document.getElementById("advisorForm");
+  const readAdvisorForm = () => {
+    const fd = new FormData(advisorForm);
+    return {
+      country: fd.get("country"), candidateType: fd.get("candidateType") || "Internal",
+      scenario: fd.get("scenario") || "Merit Increase", salary: fd.get("salary"), grade: fd.get("grade"), family: fd.get("family"), gender: fd.get("gender"),
+    };
+  };
+  if (advisorForm) {
+    advisorForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      state.decisionDraft = readAdvisorForm();
+      try { state.decisionResult = analyzeRewardCase(state.decisionDraft); }
+      catch (err) { alert(err.message); return; }
+      render();
+      const out = document.querySelector(".advisor-output");
+      if (out && window.innerWidth < 900) out.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    const countrySelect = advisorForm.querySelector('[name="country"]');
+    if (countrySelect) countrySelect.addEventListener("change", () => {
+      state.decisionDraft = readAdvisorForm();
+      state.decisionResult = null;
+      render();
+    });
+    const scenarioSelect = advisorForm.querySelector('[name="scenario"]');
+    if (scenarioSelect) scenarioSelect.addEventListener("change", () => {
+      state.decisionDraft = readAdvisorForm();
+      state.decisionDraft.candidateType = REWARD_SCENARIOS.find((s) => s.id === state.decisionDraft.scenario)?.type || "Internal";
+      state.decisionResult = null;
+      render();
+    });
+  }
+  const resetAdvisor = document.getElementById("resetAdvisor");
+  if (resetAdvisor) resetAdvisor.addEventListener("click", () => {
+    state.decisionDraft = { ...state.decisionDraft, salary: "" };
+    state.decisionResult = null;
+    render();
+  });
+  const exportAdvisor = document.getElementById("exportAdvisor");
+  if (exportAdvisor) exportAdvisor.addEventListener("click", () => {
+    const r = state.decisionResult;
+    if (r) downloadCSV(`MTN_Reward_Decision_${r.input.country.replace(/\s+/g, "_")}_${new Date().toISOString().slice(0, 10)}.csv`, kvPairsToCSV("MTN GROUP — Reward Decision", decisionResultSections(r)));
+  });
+  const printAdvisor = document.getElementById("printAdvisor");
+  if (printAdvisor) printAdvisor.addEventListener("click", () => window.print());
+  const advisorCopilot = document.getElementById("advisorCopilot");
+  if (advisorCopilot) advisorCopilot.addEventListener("click", () => {
+    const r = state.decisionResult;
+    if (!r) return;
+    const prompt = `Analyse et challenge cette recommandation : candidat ${r.input.candidateType}, ${r.input.grade}, ${r.input.family}, ${r.input.country}, genre ${r.input.gender}, salaire actuel ${Math.round(r.input.salary)} ${r.country.currency}. Proposition ${Math.round(r.proposedLCY)} ${r.country.currency} (+${(r.increase * 100).toFixed(1)}%), risque ${r.riskCategory} ${r.riskScore}/100, confiance ${(r.confidence * 100).toFixed(0)}%. Donne les contrôles de gouvernance et les alternatives.`;
+    state.tab = "copilot";
+    render();
+    const input = document.getElementById("copilotInput");
+    if (input) { input.value = prompt; input.focus(); }
+  });
+
+  // Analyse en masse : Excel/CSV -> cinq agents -> file d'exceptions.
+  const batchUpload = document.getElementById("batchUpload");
+  if (batchUpload) batchUpload.addEventListener("change", () => {
+    const file = batchUpload.files && batchUpload.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const wb = XLSX.read(e.target.result, { type: "array", cellDates: true });
+        const first = wb.Sheets[wb.SheetNames[0]];
+        const objects = XLSX.utils.sheet_to_json(first, { defval: null, raw: true });
+        if (!objects.length) throw new Error(L("Le fichier ne contient aucune ligne.", "The file contains no rows."));
+        runBatchAnalysis(objects, file.name);
+        render();
+      } catch (err) { alert(L("Échec de l’analyse : ", "Analysis failed: ") + err.message); }
+    };
+    reader.readAsArrayBuffer(file);
+  });
+  const batchTemplate = document.getElementById("batchTemplate");
+  if (batchTemplate) batchTemplate.addEventListener("click", () => {
+    const header = "Case ID;Country;Scenario;Current Salary LCY;Grade;Job Family;Gender";
+    const example = "CASE-001;South Africa;Promotion;850000;Senior Manager;Technology;Female";
+    downloadCSV("MTN_Bulk_Reward_Template.csv", "\ufeff" + header + "\n" + example);
+  });
+  const batchDemo = document.getElementById("batchDemo");
+  if (batchDemo) batchDemo.addEventListener("click", () => { runBatchAnalysis(demoBatchRows(50), "50 synthetic demo cases"); render(); });
+  const batchToggle = document.getElementById("batchToggle");
+  if (batchToggle) batchToggle.addEventListener("click", () => { state.batch.showAll = !state.batch.showAll; render(); });
+  const batchExport = document.getElementById("batchExport");
+  if (batchExport) batchExport.addEventListener("click", () => {
+    const objects = state.batch.results.map(batchFlat);
+    const headers = uniq(objects.flatMap((o) => Object.keys(o)));
+    downloadCSV(`MTN_Bulk_Reward_Results_${new Date().toISOString().slice(0, 10)}.csv`, toCSV(objects, headers.map((h) => ({ key: h, label: h }))));
+  });
+  const printBatch = document.getElementById("printBatch");
+  if (printBatch) printBatch.addEventListener("click", () => window.print());
+  view.querySelectorAll("[data-batch-open]").forEach((btn) => btn.addEventListener("click", () => {
+    const item = state.batch.results[Number(btn.dataset.batchOpen)];
+    if (!item || !item.result) return;
+    state.decisionDraft = { ...item.input, salary: String(item.input.salary) };
+    state.decisionResult = item.result;
+    state.tab = "advisor";
+    render();
+  }));
 
   // Sous-onglets Reporting
   view.querySelectorAll("[data-subtab]").forEach((b) =>
@@ -1671,7 +2551,8 @@ function attachHandlers(tabId) {
       } catch (e) {
         const local = copilotAnswer(q);
         text = "[moteur local] " + q;
-        html = `<span class="badge warn">OpenAI indisponible</span> Bascule sur le moteur local.<br>${local}<div class="agent-meta">Erreur : ${esc(e.message)}</div>`;
+        console.warn("Copilot API unavailable; local analytical fallback used.", e);
+        html = `<span class="badge warn">${L("Service IA indisponible", "AI service unavailable")}</span> ${L("Réponse produite par le moteur analytique local.", "Answer produced by the local analytical engine.")}<br>${local}`;
       }
     } else {
       const local = copilotAnswer(q);
@@ -1730,12 +2611,14 @@ function attachHandlers(tabId) {
       CONFIG.countries[code] = CONFIG.countries[code] || {};
       CONFIG.countries[code][k] = parseFloat(el.value);
     });
+    MODEL_ANALYTICS_CACHE = null;
     saveConfig();
     render();
   });
   const resetBtn = document.getElementById("resetConfig");
   if (resetBtn) resetBtn.addEventListener("click", () => {
     CONFIG = structuredClone(DEFAULT_CONFIG);
+    MODEL_ANALYTICS_CACHE = null;
     saveConfig();
     render();
   });
@@ -1819,6 +2702,7 @@ function ingestWorkbook(arrayBuffer, filename) {
   }
   DATA.sources = uniq([...(DATA.sources || []), filename]);
   DATA.generatedAt = new Date().toISOString().slice(0, 19).replace("T", " ");
+  MODEL_ANALYTICS_CACHE = null;
   return loaded;
 }
 

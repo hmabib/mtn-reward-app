@@ -28,6 +28,15 @@ Le conteneur sert la partie statique ; le Copilot bascule alors automatiquement 
 
 ## Fonctionnalités
 
+- **Reward Decision Studio (prioritaire)** : nouveau cas interne/externe à partir de 4 données candidat (salaire, grade, job family, genre) et du contexte pays ; comparaison pairs, P25/P50/P75, proposition d'augmentation, pay gender equity, risque rétention/attraction, confiance, gouvernance et export CSV/PDF.
+- **Analyse en masse** : import Excel/CSV jusqu'à 1 000 lignes, orchestration des cinq agents, dashboard pays/scénario/métier, export complet et file ne présentant par défaut que les exceptions aux Reward Partners.
+- **Six scénarios Reward** : promotion, recrutement externe, contre-offre, ajustement marché, correction d'équité et merit increase.
+- **Orchestration multi-agent structurée** : chaque agent retourne statut, confiance, métriques et flags ; l'orchestrateur détecte les contradictions, documente l'arbitrage et classe le dossier en `auto_clear` ou `exception`.
+- **Gouvernance des modèles** : régression pay equity contrôlée, chemin de calibration sur départs historiques, minimum de cohorte, PSI de dérive et comparaison descriptive des scores par genre.
+- **Benchmarks enrichis** : comparaison exacte, benchmark pays et benchmark métier multi-pays, avec tous les montants en monnaie locale et en USD.
+- **Bilingue FR/EN** : bascule instantanée de la navigation et des parcours prioritaires.
+- **Copilot contextuel** : accès au cas courant, au batch, aux exceptions, aux cinq agents, aux benchmarks pays/métier et aux indicateurs de gouvernance.
+- **Cohortes explicables** : recherche exacte pays + grade + job family, puis proxies contrôlés et signalés si les données sont insuffisantes ; le niveau de confiance baisse automatiquement.
 - **Reporting exécutif amélioré** : 6 KPIs + sous-onglets *Vue d'ensemble* (mix par raison, priorité & gouvernance), *Analyses* (graphiques canvas : coût par pays, augmentation par raison, donut gouvernance, scatter risque×augmentation, exposition « sous le marché » par famille), *Export* (6 rapports CSV prêts / aperçus).
 - **Agent conversationnel OpenAI** : `/api/chat` (function serverless Vercel) appelle OpenAI avec le contexte de données compact ; clé `OPENAI_API_KEY` lue côté serveur (env Vercel), jamais exposée au navigateur. Bascule automatique sur le moteur local si l'API est indisponible. **Paramétrage dans le Copilot** : modèle (gpt-4o-mini, gpt-4o, gpt-4.1…), température, tokens max, instructions système additionnelles, activation OpenAI on/off — persisté localement.
 - **Moteur NLP local** : extraction d'entités (pays, job family, niveau, employé/cas, seuil %) et détection d'intention (`budget_compa`, `hiring_range`, `retention`, `equity`, `below_market`, `person`, `planning`) ; les entités reconnues sont affichées en *chips* au-dessus de la réponse. Fonctionne sans OpenAI, réponses déterministes fondées sur les données chargées.
@@ -41,6 +50,9 @@ Le conteneur sert la partie statique ; le Copilot bascule alors automatiquement 
 - **Exports CSV** : chaque tableau exporte les lignes filtrées/triées (séparateur `;`, BOM, compatible Excel).
 - **Configuration** : compa-ratio cible, seuil pay equity, seuils de risque rétention, paramètres par pays.
 - **Deep-linking** : `index.html#exec-analytics`, `#exec-export`, `#person`, `#copilot`…
+- **Responsive** : parcours de décision, navigation, formulaires, cartes et tableaux adaptés aux écrans desktop, tablette et mobile.
+
+Le prompt maître réutilisable et les mandats des cinq agents sont documentés dans [`AI_REWARD_AGENT_PROMPT.md`](AI_REWARD_AGENT_PROMPT.md).
 
 ## Données
 

@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="MTN Group AI Reward decision-support suite for salary proposals, benchmarking, increase planning, pay equity and retention risk.">
 <title>MTN Group — AI Reward Agent Suite</title>
 <link rel="stylesheet" href="styles.css">
 <script>
@@ -39,12 +40,13 @@ catch (e) { document.documentElement.classList.add("locked"); }
     </svg>
     <div class="brand-txt">
       <h1>AI Reward Agent Suite</h1>
-      <p>MTN Group · Salary Proposal · Benchmarking · Planning · Equity · Retention · Copilot</p>
+      <p id="brandSubtitle">MTN Group · Salary Proposal · Benchmarking · Planning · Equity · Retention · Copilot</p>
     </div>
   </div>
   <div class="topbar-actions">
     <span id="dataSource" class="data-source" title="Source des données"></span>
-    <label class="btn btn-dark" for="xlsxUpload">Charger un Excel</label>
+    <button class="btn lang-toggle" id="langToggle" type="button" aria-label="Switch language">EN</button>
+    <label class="btn btn-dark" id="xlsxUploadLabel" for="xlsxUpload">Charger un Excel</label>
     <input type="file" id="xlsxUpload" accept=".xlsx,.xls" hidden>
   </div>
 </header>
